@@ -34,6 +34,7 @@ _MAX_RECONNECT_ATTEMPTS = 3
 _RECONNECT_BASE_DELAY_SECONDS = 1.0
 _RECONNECT_MAX_DELAY_SECONDS = 8.0
 _KEEPALIVE_FAILURES_BEFORE_RECONNECT = 2
+_BROADCAST_NODE_NUM = 0xFFFFFFFF
 
 
 @dataclass(frozen=True)
@@ -493,13 +494,17 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
         pubsub_bus = self._pubsub_bus or _default_pubsub_bus()
 
         def _callback(packet: Any, interface: Any = None) -> None:
-            if interface is not None and interface is not client:
+            if interface is not client:
                 logger.debug(
                     "Meshtastic %s inbound packet ignored because it came from a different interface",
                     self.transport_name,
                 )
                 return
-            self._schedule_inbound_dispatch(packet)
+            payload = _sdk_inbound_payload(packet, client)
+            if payload is None:
+                logger.debug("Meshtastic %s inbound destination ignored", self.transport_name)
+                return
+            self._schedule_inbound_dispatch(payload)
 
         subscribe = getattr(pubsub_bus, "subscribe", None)
         if not callable(subscribe):
@@ -520,7 +525,7 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
             unsubscribe(self._pubsub_callback, self._INBOUND_TOPIC)
         self._pubsub_callback = None
 
-    def _schedule_inbound_dispatch(self, packet: Any) -> None:
+    def _schedule_inbound_dispatch(self, payload: dict[str, Any]) -> None:
         loop = self._event_loop
         if loop is None:
             logger.debug(
@@ -529,7 +534,6 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
             )
             return
 
-        payload = _as_payload(packet)
         future = asyncio.run_coroutine_threadsafe(self.emit_inbound(payload), loop)
 
         def _log_result(done_future):
@@ -539,6 +543,31 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
                 logger.exception("Meshtastic %s inbound dispatch failed", self.transport_name)
 
         future.add_done_callback(_log_result)
+
+
+def _sdk_inbound_payload(packet: Any, client: Any) -> dict[str, Any] | None:
+    """Classify wire destinations before handing the packet to adapter policy."""
+    if not isinstance(packet, dict):
+        return None
+
+    # The numeric protobuf destination is authoritative; toId is an SDK lookup.
+    destination = packet.get("to")
+    if type(destination) is not int or not 0 < destination <= _BROADCAST_NODE_NUM:
+        return None
+
+    is_group = destination == _BROADCAST_NODE_NUM
+    if is_group:
+        # Protobuf omits the default (primary) channel on decoded packets.
+        channel = packet.get("channel", 0)
+        if type(channel) is not int or channel < 0:
+            return None
+    else:
+        local_node_num = getattr(getattr(client, "localNode", None), "nodeNum", None)
+        if type(local_node_num) is not int or destination != local_node_num:
+            return None
+        channel = None
+
+    return dict(packet, is_group=is_group, channel_index=channel)
 
 
 class SerialMeshtasticTransport(_PubSubMeshtasticTransport):
@@ -771,7 +800,7 @@ def _destination_id_to_uint32(destination_id: str | None) -> int:
     """Encode a canonical Meshtastic destination ID for a MeshPacket."""
 
     if destination_id is None or destination_id == "^all":
-        return 0xFFFFFFFF
+        return _BROADCAST_NODE_NUM
 
     value = str(destination_id).strip().lower()
     if value.startswith("!"):

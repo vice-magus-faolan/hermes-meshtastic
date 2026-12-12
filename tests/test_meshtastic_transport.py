@@ -24,7 +24,6 @@ from tests.meshtastic_harness import (
     StubAdapterTransport,
     StubSendTransport,
     cfg,
-    group_payload,
     valid_serial_extra,
     valid_tcp_extra,
 )
@@ -169,6 +168,14 @@ class _FakeTcpClient(_FakeSerialClient):
     def __init__(self) -> None:
         super().__init__()
         self.nodes = {"!43b64008": {"num": 1136017416}}
+
+
+def _sdk_broadcast(text: str) -> dict[str, object]:
+    return {
+        "from": 0x89ABCDEF,
+        "to": 0xFFFFFFFF,
+        "decoded": {"portnum": "TEXT_MESSAGE_APP", "text": text},
+    }
 
 
 def test_transport_connect_disconnect_success() -> None:
@@ -323,10 +330,11 @@ def test_serial_transport_subscribes_inbound_pubsub_packets() -> None:
         assert topic == "meshtastic.receive"
         assert callable(callback)
 
-        callback(group_payload(text="bridge me", sender="89ABCDEF"), fake_client)
+        packet = _sdk_broadcast("bridge me")
+        callback(packet, fake_client)
         await asyncio.wait_for(delivered.wait(), timeout=1.0)
 
-        assert received == [group_payload(text="bridge me", sender="89ABCDEF")]
+        assert received == [dict(packet, is_group=True, channel_index=0)]
 
         await transport.disconnect()
         assert fake_pubsub.subscriptions == []
@@ -359,13 +367,14 @@ def test_serial_transport_ignores_packets_from_other_interface() -> None:
         callback, _topic = fake_pubsub.subscriptions[0]
         assert callable(callback)
 
-        callback(group_payload(text="ignore me", sender="89ABCDEF"), other_client)
+        callback(_sdk_broadcast("ignore me"), other_client)
         await asyncio.sleep(0.05)
         assert received == []
 
-        callback(group_payload(text="accept me", sender="89ABCDEF"), fake_client)
+        packet = _sdk_broadcast("accept me")
+        callback(packet, fake_client)
         await asyncio.sleep(0.05)
-        assert received == [group_payload(text="accept me", sender="89ABCDEF")]
+        assert received == [dict(packet, is_group=True, channel_index=0)]
 
         await transport.disconnect()
 
@@ -420,10 +429,11 @@ def test_tcp_transport_subscribes_inbound_pubsub_packets_and_reports_probe_detai
         assert topic == "meshtastic.receive"
         assert callable(callback)
 
-        callback(group_payload(text="bridge over tcp", sender="89ABCDEF"), fake_client)
+        packet = _sdk_broadcast("bridge over tcp")
+        callback(packet, fake_client)
         await asyncio.wait_for(delivered.wait(), timeout=1.0)
 
-        assert received == [group_payload(text="bridge over tcp", sender="89ABCDEF")]
+        assert received == [dict(packet, is_group=True, channel_index=0)]
 
         probe = await transport.probe()
         assert probe["ok"] is True
