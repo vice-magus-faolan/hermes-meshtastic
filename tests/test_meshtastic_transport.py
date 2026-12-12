@@ -12,8 +12,8 @@ import pytest
 
 from meshtastic.protobuf import mesh_pb2, portnums_pb2
 
-from plugins.platforms.meshtastic import adapter
-from plugins.platforms.meshtastic.transport import (
+from mesh_gateway import adapter
+from mesh_gateway.transport import (
     HttpMeshtasticTransport,
     MeshtasticTransport,
     SendOutcomeIndeterminate,
@@ -538,6 +538,8 @@ def test_adapter_tcp_runtime_uses_official_library_shape(monkeypatch: pytest.Mon
                 self.hostname = hostname
                 self.portNumber = portNumber
                 self.localNode = SimpleNamespace(nodeNum=1234)
+                self.isConnected = Event()
+                self.isConnected.set()
                 self.nodes = {"!43b64008": {"num": 1136017416}}
                 self.closed = False
                 self.send_calls: list[dict[str, object]] = []

@@ -1,16 +1,11 @@
 from __future__ import annotations
 
-import abc
 import asyncio
-import importlib.util
-import sys
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from plugins.platforms.meshtastic import adapter
-from plugins.platforms.meshtastic.config_schema import (
+from mesh_gateway import adapter
+from mesh_gateway.config_schema import (
     ConfigValidationError,
     normalize_node_id,
     normalize_outbound_target,
@@ -178,87 +173,6 @@ def test_adapter_get_chat_info_scaffold_shape() -> None:
     assert channel_info["id"] == "channel/7"
     assert channel_info["name"] == "Meshtastic channel 7"
     assert channel_info["type"] == "channel"
-
-
-def test_adapter_instantiates_against_contract_faithful_base(monkeypatch: pytest.MonkeyPatch) -> None:
-    gateway_pkg = ModuleType("gateway")
-    gateway_pkg.__path__ = []  # type: ignore[attr-defined]
-    gateway_config = ModuleType("gateway.config")
-    gateway_base_pkg = ModuleType("gateway.platforms")
-    gateway_base_pkg.__path__ = []  # type: ignore[attr-defined]
-    gateway_base = ModuleType("gateway.platforms.base")
-
-    class Platform(str):
-        pass
-
-    class SendResult(SimpleNamespace):
-        def __init__(
-            self,
-            success: bool,
-            message_id: str | None = None,
-            error: str | None = None,
-            raw_response: object | None = None,
-            retryable: bool = False,
-        ):
-            super().__init__(
-                success=success,
-                message_id=message_id,
-                error=error,
-                raw_response=raw_response,
-                retryable=retryable,
-            )
-
-    class BasePlatformAdapter(abc.ABC):
-        def __init__(self, config: object, platform: object):
-            self.config = config
-            self.platform = platform
-            self._running = False
-            self._fatal_error_message: str | None = None
-
-        def _set_fatal_error(self, code: str, message: str, *, retryable: bool) -> None:
-            del code, retryable
-            self._fatal_error_message = message
-
-        def _mark_connected(self) -> None:
-            self._running = True
-
-        def _mark_disconnected(self) -> None:
-            self._running = False
-
-        @abc.abstractmethod
-        async def get_chat_info(self, chat_id: str) -> dict[str, object]:
-            raise NotImplementedError
-
-    class MessageType(str):
-        TEXT = "text"
-
-    class MessageEvent:
-        pass
-
-    setattr(gateway_config, "Platform", Platform)
-    setattr(gateway_base, "BasePlatformAdapter", BasePlatformAdapter)
-    setattr(gateway_base, "MessageEvent", MessageEvent)
-    setattr(gateway_base, "MessageType", MessageType)
-    setattr(gateway_base, "SendResult", SendResult)
-
-    monkeypatch.setitem(sys.modules, "gateway", gateway_pkg)
-    monkeypatch.setitem(sys.modules, "gateway.config", gateway_config)
-    monkeypatch.setitem(sys.modules, "gateway.platforms", gateway_base_pkg)
-    monkeypatch.setitem(sys.modules, "gateway.platforms.base", gateway_base)
-
-    adapter_path = Path(__file__).resolve().parents[1] / "plugins/platforms/meshtastic/adapter.py"
-    module_name = "plugins.platforms.meshtastic.adapter_contract_probe"
-    spec = importlib.util.spec_from_file_location(module_name, adapter_path)
-    assert spec is not None and spec.loader is not None
-    contract_adapter = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, module_name, contract_adapter)
-    spec.loader.exec_module(contract_adapter)
-
-    assert contract_adapter.BasePlatformAdapter is BasePlatformAdapter
-    instance = contract_adapter.MeshtasticAdapter(cfg(valid_serial_extra()))
-    info = asyncio.run(instance.get_chat_info("channel/0"))
-    assert isinstance(instance, contract_adapter.BasePlatformAdapter)
-    assert info["type"] == "channel"
 
 
 def test_env_enablement_serial(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,7 +9,7 @@ Define an implementation-ready V0 contract for a Hermes-native Meshtastic platfo
 ### In scope (V0)
 - Native Hermes platform registration (`plugin.yaml`, `register(ctx)`, adapter hooks)
 - Serial transport
-- HTTP transport
+- Send-only HTTP transport (separate from the TCP/protobuf port)
 - TCP transport via the Meshtastic Python library
 - Inbound DM and group/channel message handling
 - Outbound plain-text-only delivery
@@ -67,6 +67,7 @@ Define an implementation-ready V0 contract for a Hermes-native Meshtastic platfo
 - Plain text only.
 - Reject attachments/media/rich payload variants.
 - Normalize text for safe send (newline normalization, control-character stripping, empty-content rejection).
+- Replies are display text, not a reversible encoding. Normalization and trimming around chunk boundaries can lose whitespace even when every chunk arrives in order.
 - Chunking is UTF-8 byte-based with a hard maximum of 200 bytes per chunk.
 - Default chunk sizing and pacing:
   - `text_chunk_bytes`: 180
@@ -75,9 +76,9 @@ Define an implementation-ready V0 contract for a Hermes-native Meshtastic platfo
 
 7) Failure and retry semantics
 - Delivery errors include chunk index and chunk count context.
-- Retryable behavior:
-  - `retryable=true` only when zero chunks were sent
-  - partial delivery failures are non-retryable to avoid blind duplicate retransmits
+- Retry only when submission is known not to have started and no earlier chunk was accepted.
+- Never replay the whole reply or send a fallback after a partial or uncertain submission.
+- Local transport acceptance is not evidence of radio reception or that anyone read the reply.
 
 8) Observability
 - Probe/status output must include at minimum:

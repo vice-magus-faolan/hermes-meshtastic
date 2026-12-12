@@ -1,44 +1,39 @@
-# hermes-meshtastic
+# Hermes Meshtastic
 
-Native Hermes platform plugin for Meshtastic.
+A native Hermes gateway plugin for short, plain-text Meshtastic conversations. Use TCP/protobuf or serial for two-way messaging. The HTTP transport can send but cannot receive, and its API URL is not the TCP/protobuf endpoint (normally port 4403).
 
-This repo is intended to produce a *real Hermes messaging surface* for Meshtastic rather than a direct OpenClaw port. MeshClaw is the reference for functional requirements and failure modes, but Hermes needs a native adapter built around its own gateway and platform contracts.
+## Install a versioned copy
 
-## Current stance
+This plugin targets Hermes v0.23.6. With the target profile's gateway stopped, install a trusted revision of the plugin repository using Hermes rather than linking a checkout or installing packages into its virtualenv by hand:
 
-**V0 should optimize for resilience, not breadth.**
+```sh
+hermes plugins install <repository-or-file-URL> --ref <reviewed-tag-or-commit> --no-enable
+hermes plugins enable hermes-meshtastic
+```
 
-Planned initial scope:
-- plain-text messaging only
-- direct messages and allowlisted group channels
-- Hermes-native inbound/outbound routing
-- 200-byte chunking with radio-safe pacing
-- strong logging, probes, and reconnect behavior
-- serial, HTTP, and TCP transports in V0
+Approve the declared Meshtastic SDK, PyPubSub and Requests dependencies through Hermes package management. Check `hermes plugins list` in the target profile before starting a gateway. A missing SDK is an installation failure, not a radio outage.
 
-Deferred until the base path is stable:
-- MQTT transport
-- rich pairing / approval UX
-- media support
-- automatic device mutation beyond clearly-scoped setup actions
+Keep the previous version and a backup of the profile configuration before upgrading. Stop the gateway, disable the old plugin and retain any old manually installed directory outside the plugin discovery tree before enabling the new copy. Do not overwrite an existing non-symlink install. For rollback, use the same install flow with the previous trusted revision (or restore your preserved legacy directory and its configuration if migrating from the old layout). Do not enable both copies of the Meshtastic platform together.
 
-## Working docs
+## Private messaging
 
-- `docs/requirements.md` — MeshClaw-derived functional requirements and non-goals
-- `docs/v0-spec.md` — implementation-ready V0 contract and acceptance criteria
-- `plugins/platforms/meshtastic/README.md` — plugin scaffold contract and current limits
+Start with a dedicated profile, one peer in both Hermes' gateway sender allowlist and the plugin's DM allowlist, and groups disabled. Leave `MESHTASTIC_ALLOW_ALL_USERS` unset. Use the platform's verified sender ID in canonical `!<8hex>` form; a display name is not an identity. Do not grant radio senders slash-command administration. Keep host tools, MCP servers and unrelated plugins out of the radio profile; an allowlist or concise system prompt does not restrict agent tools. The adapter does not opt in to `/update`.
 
-## Local dev bootstrap
+An env-only TCP configuration uses these settings (substitute your own radio host and peer):
 
-To load this plugin into a local Hermes profile during development:
+```dotenv
+MESHTASTIC_TRANSPORT=tcp
+MESHTASTIC_TCP_HOST=radio.example.invalid
+MESHTASTIC_TCP_PORT=4403
+MESHTASTIC_DM_POLICY=allowlist
+MESHTASTIC_DM_ALLOWLIST=!89abcdef
+MESHTASTIC_GROUP_POLICY=disabled
+```
 
-- `bash scripts/dev-bootstrap.sh`
-- `uv pip install --python ~/.hermes/hermes-agent/venv/bin/python 'meshtastic>=2.7,<3'`
+Use `MESHTASTIC_SERIAL_PATH` for serial or `MESHTASTIC_HTTP_BASE_URL` for HTTP. For YAML and other settings, see the [V0 configuration contract](docs/v0-spec.md#configuration-contract-v0). Outbound targets are `node/!89abcdef` and `channel/0`; groups require a separate channel policy.
 
-The bootstrap script creates a symlink under `${HERMES_HOME:-~/.hermes}/plugins/platforms/meshtastic` and refuses to delete an existing non-symlink destination unless `--force` is explicit.
+## Connection and delivery
 
-The Meshtastic Python library is a runtime dependency for serial and TCP transports. If Hermes is running from a different virtualenv, point `uv pip install --python ...` at that interpreter instead.
+A TCP probe uses the SDK link state, not cached node entries. Following link loss the adapter tries a bounded reconnect. Check the transport mode, address, last probe error, and reconnect count before changing configuration. A successful send means the local transport accepted the message, not that a peer received or read it. An uncertain send may have arrived: the adapter does not automatically replay partial or uncertain replies.
 
-## Why this exists
-
-Meshtastic is not Telegram with worse bandwidth. It is a constrained radio medium with different failure modes, delivery limits, and abuse risks. The adapter should treat that as a first-class design constraint.
+Text is for display. The default is 180 UTF-8 bytes per chunk, with a hard ceiling of 200 and 1.5 seconds between chunks by default. Normalization and trimming at chunk boundaries may lose whitespace even when every chunk arrives in order. The plugin does not provide message framing, reassembly, media, MQTT, or pairing.

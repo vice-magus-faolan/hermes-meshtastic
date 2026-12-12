@@ -1,9 +1,7 @@
 """Exercise serialized radio packets in an isolated native Hermes test process."""
 
 import asyncio
-import shutil
 from importlib import import_module
-from pathlib import Path
 from threading import Event
 
 import pytest
@@ -43,43 +41,30 @@ def _receive(
     client._handleFromRadio(frame.SerializeToString())
 
 
-@pytest.fixture(scope="module")
-def native_adapter(tmp_path_factory):
-    home = tmp_path_factory.mktemp("native-hermes")
-    with pytest.MonkeyPatch.context() as env:
-        env.setenv("HERMES_HOME", str(home))
-        pytest.importorskip("gateway", reason="requires native Hermes; no fallback adapter")
-        from gateway.config import PlatformConfig
-        from gateway.platform_registry import platform_registry
-        from gateway.platforms.base import BasePlatformAdapter
-        from hermes_cli.plugins import discover_plugins
+@pytest.fixture
+def native_adapter(registered_platform):
+    from gateway.config import PlatformConfig
+    from gateway.platforms.base import BasePlatformAdapter
 
-        plugin = Path("plugins/platforms/meshtastic")
-        shutil.copytree(Path(__file__).resolve().parents[1] / plugin, home / plugin)
-        (home / "config.yaml").write_text(
-            "plugins:\n  enabled: [meshtastic-platform, platforms/meshtastic]\n", encoding="utf-8"
+    def make_adapter(client_factory, *, keepalive=False, **extra):
+        settings = {
+            "transport": "tcp",
+            "tcp_host": "127.0.0.1",
+            "dm_policy": "allowlist",
+            "dm_allowlist": [_PEER_ID],
+            "group_policy": "disabled",
+        }
+        cfg = PlatformConfig(enabled=True, extra=settings | extra)
+        registered = registered_platform.create_adapter("meshtastic", cfg)
+        assert isinstance(registered, BasePlatformAdapter)
+        adapter_module = import_module(type(registered).__module__)
+        transport_module = import_module(".transport", adapter_module.__package__)
+        transport = transport_module.TcpMeshtasticTransport(
+            "127.0.0.1", client_factory=client_factory, keepalive_enabled=keepalive
         )
-        discover_plugins()
+        return adapter_module.MeshtasticAdapter(cfg, transport=transport), transport
 
-        def make_adapter(client_factory, *, keepalive=False, **extra):
-            settings = {
-                "transport": "tcp",
-                "tcp_host": "127.0.0.1",
-                "dm_policy": "allowlist",
-                "dm_allowlist": [_PEER_ID],
-                "group_policy": "disabled",
-            }
-            cfg = PlatformConfig(enabled=True, extra=settings | extra)
-            registered = platform_registry.create_adapter("meshtastic", cfg)
-            assert isinstance(registered, BasePlatformAdapter)
-            adapter_module = import_module(type(registered).__module__)
-            transport_module = import_module(".transport", adapter_module.__package__)
-            transport = transport_module.TcpMeshtasticTransport(
-                "127.0.0.1", client_factory=client_factory, keepalive_enabled=keepalive
-            )
-            return adapter_module.MeshtasticAdapter(cfg, transport=transport), transport
-
-        yield make_adapter
+    return make_adapter
 
 
 def test_decoded_packets_route_only_to_authorized_sessions(native_adapter, monkeypatch):

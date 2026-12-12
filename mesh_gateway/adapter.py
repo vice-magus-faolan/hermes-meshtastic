@@ -13,10 +13,12 @@ import asyncio
 import importlib
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import Enum
 from typing import Any, Mapping, Optional
+
+from gateway.config import Platform
+from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 
 from .config_schema import (
     ConfigValidationError,
@@ -56,136 +58,11 @@ class _IgnoredInboundPayload(ValueError):
     """Raised for valid Meshtastic packets that should not enter Hermes chat routing."""
 
 
-class _PlatformValue(str):
-    """String wrapper that mimics Enum-style ``.value`` access."""
-
-    @property
-    def value(self) -> str:
-        return str(self)
-
-
-# Hermes runtime types are optional for local/unit testing in this standalone repo.
-try:  # pragma: no cover - exercised in Hermes runtime, not local scaffold tests.
-    _gateway_config = importlib.import_module("gateway.config")
-    _gateway_base = importlib.import_module("gateway.platforms.base")
-    Platform = _gateway_config.Platform
-    BasePlatformAdapter = _gateway_base.BasePlatformAdapter
-    MessageEvent = _gateway_base.MessageEvent
-    MessageType = _gateway_base.MessageType
-    SendResult = _gateway_base.SendResult
-except Exception:  # pragma: no cover
-
-    class MessageType(str, Enum):  # type: ignore[no-redef]
-        TEXT = "text"
-
-    @dataclass
-    class MessageEvent:  # type: ignore[no-redef]
-        text: str
-        message_type: MessageType = MessageType.TEXT
-        source: Any = None
-        raw_message: Any = None
-        message_id: Optional[str] = None
-        platform_update_id: Optional[int] = None
-        media_urls: list[str] = field(default_factory=list)
-        media_types: list[str] = field(default_factory=list)
-        reply_to_message_id: Optional[str] = None
-        reply_to_text: Optional[str] = None
-        auto_skill: Optional[str | list[str]] = None
-        channel_prompt: Optional[str] = None
-        channel_context: Optional[str] = None
-        internal: bool = False
-        timestamp: datetime = field(default_factory=datetime.now)
-
-    @dataclass
-    class _FallbackSessionSource:
-        platform: Any
-        chat_id: str
-        chat_name: Optional[str] = None
-        chat_type: str = "dm"
-        user_id: Optional[str] = None
-        user_name: Optional[str] = None
-        thread_id: Optional[str] = None
-        chat_topic: Optional[str] = None
-        message_id: Optional[str] = None
-
-    @dataclass
-    class SendResult:  # type: ignore[no-redef]
-        success: bool
-        message_id: Optional[str] = None
-        error: Optional[str] = None
-        raw_response: Any = None
-        retryable: bool = False
-
-    class Platform(str):
-        """Fallback shim used only for local tests."""
-
-    class BasePlatformAdapter:  # type: ignore[no-redef]
-        """Fallback shim used only for local tests."""
-
-        def __init__(self, config: Any, platform: Any):
-            self.config = config
-            self.platform = platform
-            self._fatal_error_code: str | None = None
-            self._fatal_error_message: str | None = None
-            self._fatal_error_retryable: bool = True
-            self._running = False
-
-        def _set_fatal_error(
-            self,
-            code: str,
-            message: str,
-            *,
-            retryable: bool,
-        ) -> None:
-            self._fatal_error_code = code
-            self._fatal_error_message = message
-            self._fatal_error_retryable = retryable
-
-        def _mark_connected(self) -> None:
-            self._running = True
-
-        def _mark_disconnected(self) -> None:
-            self._running = False
-
-        def build_source(
-            self,
-            chat_id: str,
-            chat_name: Optional[str] = None,
-            chat_type: str = "dm",
-            user_id: Optional[str] = None,
-            user_name: Optional[str] = None,
-            thread_id: Optional[str] = None,
-            chat_topic: Optional[str] = None,
-            message_id: Optional[str] = None,
-            **_: Any,
-        ) -> _FallbackSessionSource:
-            return _FallbackSessionSource(
-                platform=self.platform,
-                chat_id=str(chat_id),
-                chat_name=chat_name,
-                chat_type=chat_type,
-                user_id=str(user_id) if user_id else None,
-                user_name=user_name,
-                thread_id=str(thread_id) if thread_id else None,
-                chat_topic=chat_topic,
-                message_id=str(message_id) if message_id else None,
-            )
-
-        async def handle_message(self, event: MessageEvent) -> None:
-            del event
-
-
-class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
+class MeshtasticAdapter(BasePlatformAdapter):
     """Hermes Meshtastic adapter with transport lifecycle management."""
 
     def __init__(self, config: Any, **kwargs: Any):
-        try:
-            platform = Platform("meshtastic")
-        except Exception:  # pragma: no cover - legacy enums without dynamic values
-            platform = _PlatformValue("meshtastic")
-        if not hasattr(platform, "value"):
-            platform = _PlatformValue(str(platform))
-        super().__init__(config=config, platform=platform)
+        super().__init__(config=config, platform=Platform("meshtastic"))
 
         self._cfg = parse_config(config)
         self._last_inbound_activity: datetime | None = None
@@ -247,7 +124,8 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
 
         thread_id: str | None = None
         if route.is_group:
-            assert route.channel_index is not None
+            if route.channel_index is None:
+                raise ValueError("group inbound route requires channel_index")
             chat_id = f"channel/{route.channel_index}"
             chat_name = route.channel_name or f"Meshtastic channel {route.channel_index}"
             chat_type = "group"
@@ -345,7 +223,8 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
     ) -> bool:
         """Apply group policy, channel allowlist, sender allowlist, and mention gate."""
 
-        assert route.channel_index is not None
+        if route.channel_index is None:
+            return False
 
         if _is_control_command(route.text):
             logger.info(
@@ -552,8 +431,15 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
 
 
 def check_requirements() -> bool:
-    """Transport dependencies are loaded lazily at connect-time."""
-
+    """Fail clearly if the Hermes PM runtime has not admitted the dependencies."""
+    for module in ("meshtastic.tcp_interface", "meshtastic.serial_interface", "pubsub", "requests"):
+        try:
+            importlib.import_module(module)
+        except ImportError as exc:
+            logger.error(
+                "Meshtastic dependency %s is unavailable; enable via Hermes PM: %s", module, exc
+            )
+            return False
     return True
 
 
@@ -672,7 +558,7 @@ def register(ctx) -> None:
         max_message_length=200,
         emoji="📡",
         pii_safe=False,
-        allow_update_command=True,
+        allow_update_command=False,
         platform_hint=_MESHTASTIC_PLATFORM_HINT,
     )
 
