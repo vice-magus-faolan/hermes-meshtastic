@@ -136,7 +136,7 @@ def test_decoded_packets_route_only_to_authorized_sessions(tmp_path, monkeypatch
                 for packet_id, (radio, sender, to, channel, text, target) in enumerate(cases, 1):
                     _receive(radio, packet_id, sender, to, channel, text)
                     assert await asyncio.wait_for(publications.get(), 3) == (
-                        packet_id, to or None, channel or None
+                        packet_id, to, channel or None
                     )
                     if target is not None:
                         chat_id, chat_type, thread_id, destination, reply_channel = target
