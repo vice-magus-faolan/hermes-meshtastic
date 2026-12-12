@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import cast
 
@@ -167,6 +168,8 @@ class _FakeSerialClient:
 class _FakeTcpClient(_FakeSerialClient):
     def __init__(self) -> None:
         super().__init__()
+        self.isConnected = Event()
+        self.isConnected.set()
         self.nodes = {"!43b64008": {"num": 1136017416}}
 
 

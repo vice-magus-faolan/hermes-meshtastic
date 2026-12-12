@@ -4,6 +4,7 @@ import asyncio
 import shutil
 from importlib import import_module
 from pathlib import Path
+from threading import Event
 
 import pytest
 from meshtastic import BROADCAST_NUM
@@ -42,41 +43,56 @@ def _receive(
     client._handleFromRadio(frame.SerializeToString())
 
 
-def test_decoded_packets_route_only_to_authorized_sessions(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    pytest.importorskip("gateway", reason="requires native Hermes; no fallback adapter")
-    from gateway.config import PlatformConfig
-    from gateway.platform_registry import platform_registry
-    from gateway.platforms.base import BasePlatformAdapter
-    from hermes_cli.plugins import discover_plugins
+@pytest.fixture(scope="module")
+def native_adapter(tmp_path_factory):
+    home = tmp_path_factory.mktemp("native-hermes")
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("HERMES_HOME", str(home))
+        pytest.importorskip("gateway", reason="requires native Hermes; no fallback adapter")
+        from gateway.config import PlatformConfig
+        from gateway.platform_registry import platform_registry
+        from gateway.platforms.base import BasePlatformAdapter
+        from hermes_cli.plugins import discover_plugins
 
-    plugin = Path("plugins/platforms/meshtastic")
-    shutil.copytree(Path(__file__).resolve().parents[1] / plugin, tmp_path / plugin)
-    (tmp_path / "config.yaml").write_text(
-        "plugins:\n  enabled: [meshtastic-platform, platforms/meshtastic]\n", encoding="utf-8"
-    )
-    discover_plugins()
-
-    async def exercise(groups_enabled):
-        cfg = PlatformConfig(enabled=True, extra={
-            "transport": "tcp",
-            "tcp_host": "127.0.0.1",
-            "dm_policy": "allowlist",
-            "dm_allowlist": [_PEER_ID],
-            "group_policy": "allowlist" if groups_enabled else "disabled",
-            "allowed_channels": [0, 2],
-            "group_sender_allowlist": [_PEER_ID],
-            "require_mention": False,
-        })
-        registered = platform_registry.create_adapter("meshtastic", cfg)
-        assert isinstance(registered, BasePlatformAdapter)
-        adapter_module = import_module(type(registered).__module__)
-        transport_module = import_module(".transport", adapter_module.__package__)
-        client, foreign = _offline_client(), _offline_client()
-        transport = transport_module.TcpMeshtasticTransport(
-            "127.0.0.1", client_factory=lambda *_: client, keepalive_enabled=False
+        plugin = Path("plugins/platforms/meshtastic")
+        shutil.copytree(Path(__file__).resolve().parents[1] / plugin, home / plugin)
+        (home / "config.yaml").write_text(
+            "plugins:\n  enabled: [meshtastic-platform, platforms/meshtastic]\n", encoding="utf-8"
         )
-        adapter = adapter_module.MeshtasticAdapter(cfg, transport=transport)
+        discover_plugins()
+
+        def make_adapter(client_factory, *, keepalive=False, **extra):
+            settings = {
+                "transport": "tcp",
+                "tcp_host": "127.0.0.1",
+                "dm_policy": "allowlist",
+                "dm_allowlist": [_PEER_ID],
+                "group_policy": "disabled",
+            }
+            cfg = PlatformConfig(enabled=True, extra=settings | extra)
+            registered = platform_registry.create_adapter("meshtastic", cfg)
+            assert isinstance(registered, BasePlatformAdapter)
+            adapter_module = import_module(type(registered).__module__)
+            transport_module = import_module(".transport", adapter_module.__package__)
+            transport = transport_module.TcpMeshtasticTransport(
+                "127.0.0.1", client_factory=client_factory, keepalive_enabled=keepalive
+            )
+            return adapter_module.MeshtasticAdapter(cfg, transport=transport), transport
+
+        yield make_adapter
+
+
+def test_decoded_packets_route_only_to_authorized_sessions(native_adapter, monkeypatch):
+    async def exercise(groups_enabled):
+        client, foreign = _offline_client(), _offline_client()
+        adapter, _ = native_adapter(
+            lambda *_: client,
+            group_policy="allowlist" if groups_enabled else "disabled",
+            allowed_channels=[0, 2],
+            group_sender_allowlist=[_PEER_ID],
+            require_mention=False,
+        )
+
         loop = asyncio.get_running_loop()
         publications = asyncio.Queue()
         replies = asyncio.Queue()
@@ -154,3 +170,144 @@ def test_decoded_packets_route_only_to_authorized_sessions(tmp_path, monkeypatch
 
     asyncio.run(exercise(groups_enabled=False))
     asyncio.run(exercise(groups_enabled=True))
+
+
+@pytest.mark.parametrize("fault", ["partial-reset", "first-timeout", "not-attempted", "none"])
+def test_native_final_reply_retry_respects_delivery_boundary(native_adapter, monkeypatch, fault):
+    head, tail = "A" * 200, "B" * 22
+    expected = [(head, _PEER_ID, 0), (tail, _PEER_ID, 0)]
+    attempted, accepted = [], []
+    release, settled = Event(), Event()
+
+    async def exercise():
+        client = _offline_client()
+        adapter, transport = native_adapter(
+            lambda *_: client, text_chunk_bytes=200, chunk_delay_seconds=0.01
+        )
+        if fault == "first-timeout":
+            transport._send_timeout_seconds = 0.05
+
+        def send(text, *, destinationId, channelIndex):
+            attempt = (text, destinationId, channelIndex)
+            attempted.append(attempt)
+            if fault == "partial-reset" and len(attempted) == 2:
+                raise ConnectionResetError("offline reset")
+            if fault == "first-timeout" and len(attempted) == 1:
+                if not release.wait(3):
+                    raise RuntimeError("test did not release send worker")
+                accepted.append(attempt)
+                settled.set()
+            else:
+                accepted.append(attempt)
+            return {"id": len(attempted)}
+
+        monkeypatch.setattr(client, "sendText", send)
+        assert await adapter.connect()
+        if fault == "not-attempted":
+            # Fail before the SDK send call. The next native attempt can acquire
+            # the same still-live link without risking duplicate delivery.
+            ensure_connected = transport.ensure_connected
+            checks = []
+
+            async def acquire_link():
+                checks.append(None)
+                return len(checks) > 1 and await ensure_connected()
+
+            monkeypatch.setattr(transport, "ensure_connected", acquire_link)
+        try:
+            result = await adapter._send_with_retry(
+                f"node/{_PEER_ID}", head + tail, max_retries=1, base_delay=0.01
+            )
+            if fault == "first-timeout":
+                assert not settled.is_set()
+                release.set()
+                assert await asyncio.to_thread(settled.wait, 2)
+                assert attempted == accepted == expected[:1]
+            elif fault == "partial-reset":
+                assert attempted == expected
+                assert accepted == expected[:1]
+            else:
+                assert attempted == accepted == expected
+            if fault in {"partial-reset", "first-timeout"}:
+                assert result.success is False and result.retryable is False
+                assert result.raw_response["sent_chunks"] == int(fault == "partial-reset")
+                assert result.raw_response["outcome"] == "indeterminate"
+            else:
+                assert result.success is True
+                assert result.raw_response["chunk_count"] == 2
+        finally:
+            release.set()
+            await adapter.disconnect()
+
+    asyncio.run(exercise())
+
+
+def test_cached_tcp_link_loss_recovers_one_native_reply(native_adapter, monkeypatch):
+    async def exercise():
+        old, replacement = _offline_client(), _offline_client()
+        old.nodes["cached"] = {"num": _PEER}
+        opens, arrivals = [], []
+        rebound = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        replies = asyncio.Queue()
+
+        def open_client(*_):
+            opens.append(None)
+            if len(opens) == 1:
+                return old
+            if len(opens) == 2:
+                raise ConnectionRefusedError("offline first reconnect failure")
+            if len(opens) == 3:
+                loop.call_soon_threadsafe(rebound.set)
+                return replacement
+            raise AssertionError("more than the expected bounded reconnect attempts")
+
+        def send(text, *, destinationId, channelIndex):
+            loop.call_soon_threadsafe(replies.put_nowait, (text, destinationId, channelIndex))
+            return {"id": 1}
+
+        async def reply(event):
+            arrivals.append(event.message_id)
+            assert event.source.chat_id == f"node/{_PEER_ID}"
+            return "recovered"
+
+        adapter, transport = native_adapter(open_client, keepalive=True)
+        transport._keepalive_interval_seconds = 0.1
+        monkeypatch.setattr(replacement, "sendText", send)
+        adapter.set_message_handler(reply)
+
+        assert await adapter.connect()
+        stale_callback = transport._pubsub_callback
+        try:
+            healthy = await adapter.probe()
+            assert healthy["transport_probe"]["node_count"] == 1
+            old._disconnected()
+            assert not old.isConnected.is_set() and old.nodes
+            unhealthy = await adapter.probe()
+            assert unhealthy["transport_probe"]["ok"] is False
+            assert unhealthy["transport_connected"] is False
+            assert unhealthy["running"] is False
+
+            await asyncio.wait_for(rebound.wait(), 4)
+            async with asyncio.timeout(2):
+                while not transport.connected:
+                    await asyncio.sleep(0.01)
+            recovered = await adapter.probe()
+            assert recovered["running"] and recovered["transport_probe"]["ok"]
+            assert recovered["reconnect_attempts"] == 2
+            stale_packet = {"id": 41, "from": _PEER, "to": _LOCAL, "text": "stale"}
+            stale_callback(stale_packet, old)
+            _receive(old, 42, _PEER, _LOCAL, 0, "old client")
+            _receive(replacement, 43, _PEER, _LOCAL, 0, "fresh private DM")
+            assert await asyncio.wait_for(replies.get(), 3) == ("recovered", _PEER_ID, 0)
+            assert arrivals == ["43"]
+        finally:
+            await adapter.disconnect()
+
+        _receive(replacement, 44, _PEER, _LOCAL, 0, "after shutdown")
+        await asyncio.sleep(0.25)  # two watchdog ticks would be enough to reconnect
+        assert arrivals == ["43"] and replies.empty()
+        assert len(opens) == 3 and not transport.connected
+        assert not any(t.get_name() == "meshtastic-tcp-keepalive" for t in asyncio.all_tasks())
+
+    asyncio.run(exercise())

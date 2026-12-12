@@ -25,7 +25,7 @@ from .config_schema import (
     parse_config,
     validate_config as validate_meshtastic_config,
 )
-from .transport import MeshtasticTransport, SendOutcomeIndeterminate, make_transport
+from .transport import MeshtasticTransport, SendNotAttempted, SendOutcomeIndeterminate, make_transport
 
 logger = logging.getLogger(__name__)
 
@@ -440,10 +440,9 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
                 )
             except Exception as exc:
                 sent_chunks = len(receipts)
-                # A thread-backed transport may finish radio delivery after the
-                # awaitable times out, so retries could duplicate the first chunk.
                 indeterminate = isinstance(exc, SendOutcomeIndeterminate)
-                retryable = sent_chunks == 0 and not isinstance(exc, TimeoutError)
+                # No receipt is not evidence that the radio got nothing.
+                retryable = sent_chunks == 0 and isinstance(exc, SendNotAttempted)
                 error = (
                     f"meshtastic outbound send failed on chunk {idx + 1}/{len(chunks)}: {exc}"
                 )
@@ -485,6 +484,28 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
             },
             retryable=False,
         )
+
+    async def _send_with_retry(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        max_retries: int = 2,
+        base_delay: float = 2.0,
+    ) -> SendResult:
+        """Hermes final-reply hook: retry only a proven pre-send failure.
+
+        The base helper can send a plain-text fallback even after a nonretryable
+        failure. Meshtastic already sends plain text, and fallback would replay
+        chunks that the radio may have accepted.
+        """
+        for attempt in range(max_retries + 1):
+            result = await self.send(chat_id, content, reply_to=reply_to, metadata=metadata)
+            if result.success or not result.retryable or attempt == max_retries:
+                return result
+            await asyncio.sleep(base_delay * 2**attempt)
+        raise ValueError("max_retries must be nonnegative")
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Return minimal chat metadata for scaffold-resolved Meshtastic targets."""
