@@ -409,7 +409,7 @@ def test_tcp_transport_subscribes_inbound_pubsub_packets_and_reports_probe_detai
         fake_pubsub = _FakePubSub()
         fake_client = _FakeTcpClient()
         transport = TcpMeshtasticTransport(
-            "192.168.132.135",
+            "192.0.2.10",
             port=4403,
             client_factory=lambda host, port: fake_client,
             pubsub_bus=fake_pubsub,
@@ -475,7 +475,7 @@ def test_tcp_send_text_always_preserves_destination_and_channel() -> None:
     async def _scenario() -> None:
         client = StrictTcpClient()
         transport = TcpMeshtasticTransport(
-            "192.168.132.135",
+            "192.0.2.10",
             client_factory=lambda host, port: client,
             keepalive_enabled=False,
         )
@@ -574,14 +574,14 @@ def test_adapter_tcp_runtime_uses_official_library_shape(monkeypatch: pytest.Mon
         assert await meshtastic.connect() is True
         assert len(FakeOfficialTcpInterface.created) == 1
         client = FakeOfficialTcpInterface.created[0]
-        assert client.hostname == "192.168.132.135"
+        assert client.hostname == "192.0.2.10"
         assert client.portNumber == 4403
         assert len(fake_pubsub.subscriptions) == 1
 
         probe = await meshtastic.probe()
         assert probe["transport_connected"] is True
         assert probe["transport"] == "tcp"
-        assert probe["transport_address"] == "192.168.132.135:4403"
+        assert probe["transport_address"] == "192.0.2.10:4403"
         assert probe["transport_probe"]["mode"] == "tcp"
         assert probe["transport_probe"]["node_count"] == 1
 
@@ -614,7 +614,7 @@ def test_make_transport_builds_tcp_transport() -> None:
         tcp_port=valid_tcp_extra()["tcp_port"],
     )
     assert isinstance(transport, TcpMeshtasticTransport)
-    assert transport.address == "192.168.132.135:4403"
+    assert transport.address == "192.0.2.10:4403"
 
 
 def test_http_probe_5xx_is_unhealthy() -> None:

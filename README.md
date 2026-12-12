@@ -7,17 +7,19 @@ A native Hermes gateway plugin for short, plain-text Meshtastic conversations. U
 This plugin targets Hermes v0.23.6. With the target profile's gateway stopped, install a trusted revision of the plugin repository using Hermes rather than linking a checkout or installing packages into its virtualenv by hand:
 
 ```sh
-hermes plugins install <repository-or-file-URL> --ref <reviewed-tag-or-commit> --no-enable
-hermes plugins enable hermes-meshtastic
+hermes -p <profile> plugins install <trusted-Git-URL> --ref <reviewed-commit> --no-enable
+hermes -p <profile> plugins enable hermes-meshtastic
 ```
 
-Approve the declared Meshtastic SDK, PyPubSub and Requests dependencies through Hermes package management. Check `hermes plugins list` in the target profile before starting a gateway. A missing SDK is an installation failure, not a radio outage.
+Approve the declared Meshtastic SDK, PyPubSub and Requests dependencies through Hermes package management. Check `hermes -p <profile> plugins list` in a fresh process before starting the profile's gateway. `hermes plugins validate <plugin-directory>` and `hermes plugins doctor <plugin-directory> --ci` check the plugin, not the radio link. A missing SDK is an installation failure, not a radio outage.
 
-Keep the previous version and a backup of the profile configuration before upgrading. Stop the gateway, disable the old plugin and retain any old manually installed directory outside the plugin discovery tree before enabling the new copy. Do not overwrite an existing non-symlink install. For rollback, use the same install flow with the previous trusted revision (or restore your preserved legacy directory and its configuration if migrating from the old layout). Do not enable both copies of the Meshtastic platform together.
+Before upgrading, record the installed Git commit and keep a copy of the profile configuration. With the gateway stopped, use `hermes -p <profile> plugins update hermes-meshtastic` for an install that follows a trusted branch. For a pinned install, select the next reviewed commit explicitly instead of assuming `update` will move the pin. Check the installed Git commit and enabled state before restarting. For rollback, reinstall the previous reviewed commit through Hermes and restore the matching configuration. When migrating from a manual install, preserve the old directory outside the discovery tree; do not overwrite it or enable both copies of the platform.
 
 ## Private messaging
 
-Start with a dedicated profile, one peer in both Hermes' gateway sender allowlist and the plugin's DM allowlist, and groups disabled. Leave `MESHTASTIC_ALLOW_ALL_USERS` unset. Use the platform's verified sender ID in canonical `!<8hex>` form; a display name is not an identity. Do not grant radio senders slash-command administration. Keep host tools, MCP servers and unrelated plugins out of the radio profile; an allowlist or concise system prompt does not restrict agent tools. The adapter does not opt in to `/update`.
+Start with a dedicated profile, one peer and groups disabled. Set `MESHTASTIC_DM_ALLOWLIST` to the peer's canonical `!<8hex>` ID in the gateway environment, even when the adapter settings come from YAML. Hermes uses this variable for its sender gate; the adapter checks its own DM allowlist as well. Leave `MESHTASTIC_ALLOW_ALL_USERS` and the global allow-all setting unset. A display name is not an identity.
+
+Do not grant radio senders slash-command administration. The adapter does not opt in to `/update`. For a chat-only profile, set the Meshtastic toolset selection to empty and leave MCP servers and unrelated plugins disabled. Inspect the effective tools for that profile before admitting a peer. An allowlist or concise system prompt does not restrict model tools.
 
 An env-only TCP configuration uses these settings (substitute your own radio host and peer):
 
@@ -30,10 +32,14 @@ MESHTASTIC_DM_ALLOWLIST=!89abcdef
 MESHTASTIC_GROUP_POLICY=disabled
 ```
 
-Use `MESHTASTIC_SERIAL_PATH` for serial or `MESHTASTIC_HTTP_BASE_URL` for HTTP. For YAML and other settings, see the [V0 configuration contract](docs/v0-spec.md#configuration-contract-v0). Outbound targets are `node/!89abcdef` and `channel/0`; groups require a separate channel policy.
+For YAML-backed configuration, keep `MESHTASTIC_DM_ALLOWLIST` in the gateway environment and put the remaining settings in the [YAML example](docs/v0-spec.md#configuration-contract-v0). Use `MESHTASTIC_SERIAL_PATH` for serial or `MESHTASTIC_HTTP_BASE_URL` for HTTP. Outbound targets are `node/!89abcdef` and `channel/0`; groups require a separate channel policy.
 
 ## Connection and delivery
 
 A TCP probe uses the SDK link state, not cached node entries. Following link loss the adapter tries a bounded reconnect. Check the transport mode, address, last probe error, and reconnect count before changing configuration. A successful send means the local transport accepted the message, not that a peer received or read it. An uncertain send may have arrived: the adapter does not automatically replay partial or uncertain replies.
 
 Text is for display. The default is 180 UTF-8 bytes per chunk, with a hard ceiling of 200 and 1.5 seconds between chunks by default. Normalization and trimming at chunk boundaries may lose whitespace even when every chunk arrives in order. The plugin does not provide message framing, reassembly, media, MQTT, or pairing.
+
+## Verify a committed revision
+
+On Linux with Docker, Git, Bash and GNU `timeout`, run `bash scripts/verify` from the checkout. It builds the official Hermes v0.23.6 test runtime and prepares dependencies in the image, which requires network access. It then runs native PM installation and update, validation, Doctor and pytest in a separate network-denied container against the printed commit. Docker gets no live profile, credentials or radio device. CI runs the same command for Python 3.11 through 3.14. A passing offline run is not proof of RF delivery.

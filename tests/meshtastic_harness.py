@@ -32,7 +32,7 @@ def valid_serial_extra(**overrides: Any) -> dict[str, Any]:
 def valid_tcp_extra(**overrides: Any) -> dict[str, Any]:
     """Return a valid baseline TCP config, with optional field overrides."""
 
-    extra = _base_extra(transport="tcp", tcp_host="192.168.132.135", tcp_port=4403)
+    extra = _base_extra(transport="tcp", tcp_host="192.0.2.10", tcp_port=4403)
     extra.update(overrides)
     return extra
 

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Verify an immutable candidate against the official Hermes runtime, without a radio.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+sha=$(git -C "$root" rev-parse --verify HEAD)
+porcelain=$(git -C "$root" status --porcelain=v1)
+if [[ -n $porcelain ]]; then
+    printf 'Commit changes before verifying; this command tests committed bytes only.\n' >&2
+    exit 1
+fi
+python_version=${1:-3.14}
+if [[ $# -gt 1 || ! $python_version =~ ^3\.(11|12|13|14)$ ]]; then
+    printf 'Usage: bash scripts/verify [3.11|3.12|3.13|3.14]\n' >&2
+    exit 2
+fi
+
+# Unique resource ownership without a host scratch directory or a bind mount.
+read -r nonce </proc/sys/kernel/random/uuid
+name="hermes-meshtastic-verify-$nonce"
+label="io.hermes-meshtastic.verify=$name"
+image="hermes-meshtastic-tests:hermes-0.23.6-py$python_version"
+
+cleanup() {
+    local result=$? failed=0 ids id resource remaining query
+    local -a args
+    trap - EXIT
+    trap '' INT TERM
+    if ids=$(timeout 8 docker container ls --all --quiet --filter "label=$label"); then
+        for id in $ids; do
+            timeout 8 docker container rm --force "$id" || failed=1
+        done
+    else
+        failed=1
+    fi
+    # No user-defined network or volume is needed. A failed query is not absence.
+    for resource in container volume network; do
+        args=()
+        if [[ $resource == container ]]; then args+=(--all); fi
+        query=0
+        remaining=$(timeout 8 docker "$resource" ls "${args[@]}" --quiet --filter "label=$label") || query=$?
+        printf 'Teardown: %s query=%s remaining=%s\n' "$resource" "$query" "${remaining:-none}"
+        if [[ $query != 0 || -n $remaining ]]; then failed=1; fi
+    done
+    printf 'Verification exit=%s teardown exit=%s\n' "$result" "$failed"
+    if [[ $result != 0 ]]; then exit "$result"; fi
+    exit "$failed"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+printf 'Candidate %s | Hermes v0.23.6 | Python %s | resource label %s\n' \
+    "$sha" "$python_version" "$label"
+# No build-context directory: the only build input is the committed Dockerfile.
+image_id=$(git -C "$root" show "$sha:tests/Dockerfile" | timeout --kill-after=5 900 docker build --quiet \
+    --build-arg "PYTHON_VERSION=$python_version" --tag "$image" -)
+printf 'Built verification image %s\n' "$image_id"
+
+# Inline bootstrap only stages the archive. Every product check lives in the tested snapshot.
+git -C "$root" archive --format=tar "$sha" | timeout --kill-after=5 240 docker run --pull never --rm --interactive \
+    --name "$name" --label "$label" --network none --cap-drop ALL \
+    --security-opt no-new-privileges --tmpfs /scratch:rw,exec,mode=1777 \
+    "$image_id" bash -euo pipefail -c '
+        umask 022
+        cat > /scratch/source.tar
+        actual=$(git get-tar-commit-id < /scratch/source.tar)
+        [[ $actual == "$1" ]]
+        mkdir /scratch/source
+        tar -xf /scratch/source.tar -C /scratch/source
+        chmod -R a-w /scratch/source
+        bash /source/scripts/verify-in-container "$actual" "$2"
+    ' verify "$sha" "$python_version"

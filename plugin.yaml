@@ -47,7 +47,7 @@ optional_env:
     prompt: "Group policy"
     password: false
   - name: MESHTASTIC_DM_ALLOWLIST
-    description: "Comma-separated allowed DM node IDs (canonicalized to !<8hex>)"
+    description: "Comma-separated allowed DM node IDs; use canonical !<8hex> IDs for the gateway sender check"
     prompt: "Allowed DM node IDs"
     password: false
   - name: MESHTASTIC_ALLOWED_CHANNELS

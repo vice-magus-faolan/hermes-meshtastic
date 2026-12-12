@@ -18,7 +18,7 @@ from tests.meshtastic_harness import cfg, valid_serial_extra, valid_tcp_extra
 def _valid_http_extra(**overrides: object) -> dict[str, object]:
     extra: dict[str, object] = {
         "transport": "http",
-        "http_base_url": "http://192.168.1.10:4403",
+        "http_base_url": "http://192.0.2.11:4403",
         "dm_policy": "allowlist",
         "group_policy": "allowlist",
         "dm_allowlist": ["!89abcdef"],
@@ -68,7 +68,7 @@ def test_parse_http_config_ok() -> None:
     parsed = parse_extra(
         {
             "transport": "http",
-            "http_base_url": "http://192.168.1.10:4403",
+            "http_base_url": "http://192.0.2.11:4403",
             "dm_policy": "allowlist",
             "group_policy": "allowlist",
             "dm_allowlist": ["!89abcdef"],
@@ -76,20 +76,20 @@ def test_parse_http_config_ok() -> None:
         }
     )
     assert parsed.transport == "http"
-    assert parsed.http_base_url == "http://192.168.1.10:4403"
+    assert parsed.http_base_url == "http://192.0.2.11:4403"
 
 
 def test_parse_tcp_config_ok() -> None:
     parsed = parse_extra(valid_tcp_extra())
     assert parsed.transport == "tcp"
-    assert parsed.tcp_host == "192.168.132.135"
+    assert parsed.tcp_host == "192.0.2.10"
     assert parsed.tcp_port == 4403
 
 
 def test_parse_tcp_alias_normalizes_to_tcp() -> None:
     parsed = parse_extra(valid_tcp_extra(transport="meshtastic_tcp"))
     assert parsed.transport == "tcp"
-    assert parsed.tcp_host == "192.168.132.135"
+    assert parsed.tcp_host == "192.0.2.10"
     assert parsed.tcp_port == 4403
 
 
@@ -119,7 +119,7 @@ def test_parse_non_tcp_rejects_non_default_tcp_port_values(
 
 def test_parse_rejects_transport_mismatch_fields() -> None:
     extra = valid_serial_extra()
-    extra["http_base_url"] = "http://192.168.1.10:4403"
+    extra["http_base_url"] = "http://192.0.2.11:4403"
     with pytest.raises(ConfigValidationError):
         parse_extra(extra)
 
@@ -161,6 +161,19 @@ def test_adapter_validate_config_and_is_connected_fail_closed() -> None:
     assert adapter.is_connected(config) is False
 
 
+def test_requirements_report_missing_sdk(monkeypatch, caplog):
+    original = adapter.importlib.import_module
+
+    def import_module(name):
+        if name == "meshtastic.tcp_interface":
+            raise ModuleNotFoundError("offline missing SDK fixture", name=name)
+        return original(name)
+
+    monkeypatch.setattr(adapter.importlib, "import_module", import_module)
+    assert adapter.check_requirements() is False
+    assert "meshtastic.tcp_interface is unavailable; enable via Hermes PM" in caplog.text
+
+
 def test_adapter_get_chat_info_scaffold_shape() -> None:
     meshtastic = adapter.MeshtasticAdapter(cfg(valid_serial_extra()))
 
@@ -199,12 +212,12 @@ def test_env_enablement_http_with_home_channel(monkeypatch: pytest.MonkeyPatch) 
 
 def test_env_enablement_tcp_with_explicit_port(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MESHTASTIC_TRANSPORT", "tcp")
-    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.168.132.135")
+    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.0.2.10")
     monkeypatch.setenv("MESHTASTIC_TCP_PORT", "4403")
     seed = adapter._env_enablement()
     assert seed is not None
     assert seed["transport"] == "tcp"
-    assert seed["tcp_host"] == "192.168.132.135"
+    assert seed["tcp_host"] == "192.0.2.10"
     assert seed["tcp_port"] == "4403"
 
 
@@ -212,12 +225,12 @@ def test_env_enablement_tcp_defaults_port_when_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("MESHTASTIC_TRANSPORT", "tcp")
-    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.168.132.135")
+    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.0.2.10")
     monkeypatch.delenv("MESHTASTIC_TCP_PORT", raising=False)
 
     seed = adapter._env_enablement()
 
     assert seed is not None
     assert seed["transport"] == "tcp"
-    assert seed["tcp_host"] == "192.168.132.135"
+    assert seed["tcp_host"] == "192.0.2.10"
     assert seed["tcp_port"] == "4403"

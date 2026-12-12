@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd /source
+printf 'Testing committed archive %s\n' "${1:?candidate commit required}"
+python --version
+actual_python=$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+[[ $actual_python == "${2:?expected Python version required}" ]]
+[[ $(git -C /opt/hermes rev-parse HEAD) == a6d60eda2aa6d0bf59189a79647ca8e35600a141 ]]
+python -m hermes_cli.main --version
+for script in scripts/verify scripts/verify-in-container; do bash -n "$script"; done
+/opt/check-tools/bin/ruff check --no-cache --select E4,E7,E9,F,B012 \
+    __init__.py mesh_gateway scripts tests
+# Make new verifier and gateway-policy functions pass the provisional threshold.
+# Report existing product/test complexity separately; it's not a refactor mandate.
+/opt/check-tools/bin/ruff check --no-cache --select C901 \
+    --config 'lint.mccabe.max-complexity = 10' scripts tests/test_meshtastic_gateway_policy.py
+/opt/check-tools/bin/ruff check --no-cache --exit-zero --select C901 \
+    --config 'lint.mccabe.max-complexity = 10' __init__.py mesh_gateway tests
+python -P /source/scripts/verify-install.py
