@@ -139,14 +139,20 @@ def test_final_reply_ledger_never_replays_silently(native_adapter, monkeypatch, 
             assert radio.attempted == (CHUNKS if fault == "partial-reset" else CHUNKS[:1])
             assert radio.accepted == CHUNKS[:1]
             assert len(_owned_retry_due()) == 1
-            before = len(radio.attempted)
+            attempted_before, accepted_before = list(radio.attempted), list(radio.accepted)
             await _redeliver_due(adapter, oid)
-            # Shared recovery resends the whole reply once, visibly marked as a
-            # possible duplicate. It is never a silent replay of accepted chunks.
-            redelivered = [text for text, *_ in radio.attempted[before:]]
-            assert redelivered and redelivered[0].startswith(RECONNECTED_MARKER.strip()[:40])
-            assert "".join(redelivered).endswith(TAIL)
-            assert _owned_retry_due() == []
+            # Acceptance: no replay after accepted chunks or an uncertain
+            # submission. A duplicate-warning prefix does not make a resend safe,
+            # so compare accepted radio content, including re-chunked text.
+            resent = "".join(text for text, *_ in radio.accepted[len(accepted_before):])
+            observed = {
+                "attempted_before": len(attempted_before),
+                "attempted_after": len(radio.attempted),
+                "marked": resent.startswith(RECONNECTED_MARKER.strip()[:20]),
+            }
+            assert radio.attempted[: len(attempted_before)] == attempted_before
+            for text, *_ in accepted_before:
+                assert text not in resent, f"accepted content resubmitted by recovery: {observed}"
         finally:
             await adapter.disconnect()
 
