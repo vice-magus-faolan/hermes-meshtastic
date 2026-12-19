@@ -1,7 +1,6 @@
 """Exercise serialized radio packets in an isolated native Hermes test process."""
 
 import asyncio
-from importlib import import_module
 from threading import Event
 
 import pytest
@@ -39,32 +38,6 @@ def _receive(
     packet.decoded.portnum = portnums_pb2.TEXT_MESSAGE_APP
     packet.decoded.payload = text.encode("utf-8")
     client._handleFromRadio(frame.SerializeToString())
-
-
-@pytest.fixture
-def native_adapter(registered_platform):
-    from gateway.config import PlatformConfig
-    from gateway.platforms.base import BasePlatformAdapter
-
-    def make_adapter(client_factory, *, keepalive=False, **extra):
-        settings = {
-            "transport": "tcp",
-            "tcp_host": "127.0.0.1",
-            "dm_policy": "allowlist",
-            "dm_allowlist": [_PEER_ID],
-            "group_policy": "disabled",
-        }
-        cfg = PlatformConfig(enabled=True, extra=settings | extra)
-        registered = registered_platform.create_adapter("meshtastic", cfg)
-        assert isinstance(registered, BasePlatformAdapter)
-        adapter_module = import_module(type(registered).__module__)
-        transport_module = import_module(".transport", adapter_module.__package__)
-        transport = transport_module.TcpMeshtasticTransport(
-            "127.0.0.1", client_factory=client_factory, keepalive_enabled=keepalive
-        )
-        return adapter_module.MeshtasticAdapter(cfg, transport=transport), transport
-
-    return make_adapter
 
 
 def test_decoded_packets_route_only_to_authorized_sessions(native_adapter, monkeypatch):

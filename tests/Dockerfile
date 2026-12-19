@@ -1,8 +1,5 @@
 # Build only the test runtime. Candidate files never enter the online build.
 # scripts/verify passes the stock release tag and its full upstream commit.
-# The read-only lock check warms uv's cache with every source the universal
-# lock names (v1.0.7 pins an Android-only psutil Git commit); plugin enablement
-# re-resolves that lock offline.
 ARG PYTHON_VERSION=3.14
 FROM python:${PYTHON_VERSION}-slim
 ARG HERMES_TAG
@@ -17,7 +14,6 @@ RUN test -n "$HERMES_TAG" && test -n "$HERMES_COMMIT" \
     && test "$(git rev-parse HEAD)" = "$HERMES_COMMIT" \
     && python -m pm.build_env --source /opt/hermes --export-requirements /opt/requirements.txt \
        --cache /opt/hermes/uv-cache \
-    && python -m pm.build_env --source /opt/hermes --check-lock --cache /opt/hermes/uv-cache \
     && python -m pm.build_env --source /opt/hermes --requirements /opt/requirements.txt \
        --lock /opt/hermes/uv.lock --out /opt/runtime --cache /opt/hermes/uv-cache \
     && ln -s /opt/runtime /opt/hermes/.venv \
@@ -26,8 +22,31 @@ RUN test -n "$HERMES_TAG" && test -n "$HERMES_COMMIT" \
        --requirement setuptools==84.1.0 --requirement wheel==0.48.0 \
        --requirement meshtastic==2.7.11 --requirement pypubsub==4.0.7 \
        --requirement 'requests>=2.31,<3' \
-    && python -m pip install --no-cache-dir --target /opt/check-tools pytest==9.2.0 ruff==0.16.9 \
-    && chown -R 65532:65532 /opt/hermes
+    && python -m pip install --no-cache-dir --target /opt/check-tools pytest==9.2.0 ruff==0.16.9
+
+# Warm the shipped uv cache through the release's own plugin admission. Newer
+# PM releases re-lock core plus plugin dependencies when a plugin is enabled,
+# which needs every Git source in core's universal lock. A candidate-free stand-in
+# declaring the same requirements runs install and enable online here; its
+# throwaway home points its machine cache at the shipped seed, then is removed.
+RUN set -eu; \
+    warm=/opt/warm; mkdir -p "$warm/home/cache" "$warm/plugin"; \
+    ln -s /opt/hermes/uv-cache "$warm/home/cache/uv"; \
+    printf '%s\n' 'name: warm-cache' 'version: 0.0.0' 'manifest_version: 2' 'api_version: 1' \
+        'description: Test-image cache warm-up.' 'python_dependencies:' \
+        '  - "meshtastic>=2.7,<3"' '  - "pypubsub>=4,<5"' '  - "requests>=2.31,<3"' \
+        > "$warm/plugin/plugin.yaml"; \
+    printf 'def register(ctx):\n    pass\n' > "$warm/plugin/__init__.py"; \
+    git -C "$warm/plugin" init --quiet --initial-branch=main; \
+    git -C "$warm/plugin" add --all; \
+    git -C "$warm/plugin" -c user.name=warm -c user.email=warm@example.invalid \
+        commit --quiet -m warm; \
+    export HERMES_HOME="$warm/home" PYTHONPATH=/opt/hermes; \
+    /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$warm/plugin" \
+        --yes-deps --no-enable </dev/null; \
+    /opt/runtime/bin/python -P -m hermes_cli.main plugins enable warm-cache </dev/null; \
+    rm -rf "$warm"; \
+    chown -R 65532:65532 /opt/hermes
 
 ENV PATH=/opt/runtime/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONPATH=/opt/hermes:/opt/check-tools PYTHONDONTWRITEBYTECODE=1 \
