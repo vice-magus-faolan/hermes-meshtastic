@@ -1,5 +1,8 @@
 # Build only the test runtime. Candidate files never enter the online build.
 # scripts/verify passes the stock release tag and its full upstream commit.
+# The read-only lock check warms uv's cache with every source the universal
+# lock names (v1.0.7 pins an Android-only psutil Git commit); plugin enablement
+# re-resolves that lock offline.
 ARG PYTHON_VERSION=3.14
 FROM python:${PYTHON_VERSION}-slim
 ARG HERMES_TAG
@@ -14,6 +17,7 @@ RUN test -n "$HERMES_TAG" && test -n "$HERMES_COMMIT" \
     && test "$(git rev-parse HEAD)" = "$HERMES_COMMIT" \
     && python -m pm.build_env --source /opt/hermes --export-requirements /opt/requirements.txt \
        --cache /opt/hermes/uv-cache \
+    && python -m pm.build_env --source /opt/hermes --check-lock --cache /opt/hermes/uv-cache \
     && python -m pm.build_env --source /opt/hermes --requirements /opt/requirements.txt \
        --lock /opt/hermes/uv.lock --out /opt/runtime --cache /opt/hermes/uv-cache \
     && ln -s /opt/runtime /opt/hermes/.venv \
