@@ -1,13 +1,17 @@
 # Build only the test runtime. Candidate files never enter the online build.
+# scripts/verify passes the stock release tag and its full upstream commit.
 ARG PYTHON_VERSION=3.14
 FROM python:${PYTHON_VERSION}-slim
+ARG HERMES_TAG
+ARG HERMES_COMMIT
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash build-essential ca-certificates git
 ENV HERMES_RUNTIME_DIR=/opt/hermes/tools
 WORKDIR /opt/hermes
-RUN git clone --depth 1 --branch v0.23.6 https://github.com/NousResearch/hermes-agent.git . \
-    && test "$(git rev-parse HEAD)" = a6d60eda2aa6d0bf59189a79647ca8e35600a141 \
+RUN test -n "$HERMES_TAG" && test -n "$HERMES_COMMIT" \
+    && git clone --depth 1 --branch "$HERMES_TAG" https://github.com/NousResearch/hermes-agent.git . \
+    && test "$(git rev-parse HEAD)" = "$HERMES_COMMIT" \
     && python -m pm.build_env --source /opt/hermes --export-requirements /opt/requirements.txt \
        --cache /opt/hermes/uv-cache \
     && python -m pm.build_env --source /opt/hermes --requirements /opt/requirements.txt \

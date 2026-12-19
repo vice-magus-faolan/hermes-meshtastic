@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -83,6 +84,10 @@ def main():
     # tested archive; the successor changes just an observable README marker.
     repo = SCRATCH / "fixture" / KEY
     shutil.copytree(SOURCE, repo, copy_function=shutil.copyfile)
+    # copytree keeps the archive's read-only directory modes. Git only needs to
+    # create .git at this disposable copy's root; /source stays immutable.
+    repo.chmod(repo.stat().st_mode | stat.S_IWUSR)
+    assert not os.access(SOURCE, os.W_OK), "candidate archive must stay read-only"
     git(repo, "init", "--quiet", "--initial-branch=main")
     first = commit(repo, "Candidate source snapshot")
     installed = home / "plugins" / KEY
