@@ -82,16 +82,18 @@ def _strip_recovery_marker(content: Any) -> str | None:
 
 
 class _KnownUnsentReplies:
-    """Replies this process proved never reached the radio, per destination.
+    """Ledgered finals this process proved never reached the radio.
 
-    Shared by every adapter instance in the process, because the gateway can
-    redeliver on a replacement adapter. Bounded; a restart forgets everything,
-    which only makes recovery refuse more.
+    One count per final, keyed by destination and text, so identical replies
+    are neither merged nor spent by an unrelated send. Shared by every adapter
+    instance in the process, because the gateway can redeliver on a
+    replacement adapter. Bounded; a restart forgets everything, which only
+    makes recovery refuse more.
     """
 
     def __init__(self, limit: int = 64) -> None:
         self._limit = limit
-        self._entries: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._counts: OrderedDict[tuple[str, str], int] = OrderedDict()
 
     @staticmethod
     def _key(destination: str, text: str) -> tuple[str, str]:
@@ -99,19 +101,31 @@ class _KnownUnsentReplies:
 
     def add(self, destination: str, text: str) -> None:
         key = self._key(destination, text)
-        self._entries[key] = None
-        self._entries.move_to_end(key)
-        while len(self._entries) > self._limit:
-            self._entries.popitem(last=False)
+        self._counts[key] = self._counts.get(key, 0) + 1
+        self._counts.move_to_end(key)
+        while len(self._counts) > self._limit:
+            self._counts.popitem(last=False)
 
-    def discard(self, destination: str, text: str) -> None:
-        self._entries.pop(self._key(destination, text), None)
-
-    def contains(self, destination: str, text: str) -> bool:
-        return self._key(destination, text) in self._entries
+    def take(self, destination: str, text: str) -> bool:
+        """Spend one proof for this destination and text, if any is left."""
+        key = self._key(destination, text)
+        count = self._counts.pop(key, 0)
+        if count > 1:
+            self._counts[key] = count - 1
+        return count > 0
 
 
 _KNOWN_UNSENT = _KnownUnsentReplies()
+_LEDGERED_FINALS_LIMIT = 64
+
+
+def _remember_unsent(chat_id: str, text: str) -> None:
+    """Record one ledgered final, in the form a redelivery of it will take."""
+
+    try:
+        _KNOWN_UNSENT.add(normalize_outbound_target(chat_id).canonical, _coerce_plain_text(text))
+    except (ConfigValidationError, ValueError):
+        pass  # Never sendable, so a redelivery is refused like any unproven one.
 
 
 class MeshtasticAdapter(BasePlatformAdapter):
@@ -121,6 +135,8 @@ class MeshtasticAdapter(BasePlatformAdapter):
         super().__init__(config=config, platform=Platform("meshtastic"))
 
         self._cfg = parse_config(config)
+        # Ledger obligation id -> (chat_id, text) between record and finalize.
+        self._ledgered_finals: dict[str, tuple[str, str]] = {}
         self._last_inbound_activity: datetime | None = None
         self._last_outbound_activity: datetime | None = None
         self._transport: MeshtasticTransport = kwargs.get("transport") or make_transport(
@@ -342,10 +358,18 @@ class MeshtasticAdapter(BasePlatformAdapter):
         thread_id: Optional[str] = None,
         **kwargs: Any,
     ) -> SendResult:
-        """Send plain-text replies over Meshtastic with chunking and pacing."""
+        """Send plain-text replies over Meshtastic with chunking and pacing.
+
+        Hermes' delivery ledger redelivers a failed final through this method
+        with a may-be-duplicate marker; fresh finals use ``_send_with_retry``.
+        """
 
         del reply_to, thread_id
+        return await self._deliver(chat_id, content, kwargs, may_be_redelivery=True)
 
+    async def _deliver(
+        self, chat_id: str, content: Any, kwargs: dict[str, Any], *, may_be_redelivery: bool
+    ) -> SendResult:
         try:
             target = normalize_outbound_target(chat_id)
         except ConfigValidationError as exc:
@@ -358,17 +382,19 @@ class MeshtasticAdapter(BasePlatformAdapter):
                 retryable=False,
             )
 
-        # Gateway recovery prefixes a may-be-duplicate marker. Meshtastic resends
-        # only content this process proved never reached the radio, and then
-        # without the marker, so a recovered reply cannot repeat airtime.
-        recovered = _strip_recovery_marker(content)
+        recovered = _strip_recovery_marker(content) if may_be_redelivery else None
         try:
             text = _coerce_plain_text(content if recovered is None else recovered)
             chunks = _chunk_text(text, self._cfg.text_chunk_bytes)
         except ValueError as exc:
             return SendResult(success=False, error=str(exc), retryable=False)
+        if recovered is None:
+            return await self._send_chunks(target, chunks)
 
-        if recovered is not None and not _KNOWN_UNSENT.contains(target.canonical, text):
+        # Possibly a ledger redelivery. Resend only a final this process proved
+        # never reached the radio, once and without the marker, so a recovered
+        # reply cannot repeat airtime. Stock passes no provenance (see README).
+        if not _KNOWN_UNSENT.take(target.canonical, text):
             logger.warning(
                 "Meshtastic recovery not resent to %s: the reply may already be on air",
                 target.canonical,
@@ -379,14 +405,37 @@ class MeshtasticAdapter(BasePlatformAdapter):
                 retryable=False,
                 raw_response={"outcome": "replay_refused", "sent_chunks": 0},
             )
-
-        # From the first submission on, the reply is no longer known to be
-        # unsent. Only a send proven to have reached nothing restores that.
-        _KNOWN_UNSENT.discard(target.canonical, text)
         result = await self._send_chunks(target, chunks)
-        if result.retryable:
+        if result.retryable:  # Still provably unsent: the final keeps its proof.
             _KNOWN_UNSENT.add(target.canonical, text)
         return result
+
+    async def _record_delivery_obligation(
+        self, event: MessageEvent, session_key: str, text_content: str, *args: Any, **kwargs: Any
+    ) -> Optional[str]:
+        """Stock per-adapter ledger seam: remember which final each obligation is."""
+        obligation_id = await super()._record_delivery_obligation(
+            event, session_key, text_content, *args, **kwargs
+        )
+        if obligation_id is not None:
+            self._ledgered_finals[obligation_id] = (event.source.chat_id, text_content)
+            while len(self._ledgered_finals) > _LEDGERED_FINALS_LIMIT:
+                self._ledgered_finals.pop(next(iter(self._ledgered_finals)))
+        return obligation_id
+
+    async def _finalize_delivery_obligation(
+        self, obligation_id: str, result: Any, event: MessageEvent, delivery_adapter: Any
+    ) -> None:
+        """Stock per-adapter ledger seam: keep proof that a ledgered final never left."""
+        final = self._ledgered_finals.pop(obligation_id, None)
+        proven_unsent = (
+            isinstance(delivery_adapter, MeshtasticAdapter)
+            and not getattr(result, "success", False)
+            and getattr(result, "retryable", False) is True
+        )
+        if final is not None and proven_unsent:
+            _remember_unsent(*final)
+        await super()._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
 
     async def _send_chunks(self, target: Any, chunks: list[str]) -> SendResult:
         """Submit chunks in order; stop at the first failure and say what is known."""
@@ -460,10 +509,13 @@ class MeshtasticAdapter(BasePlatformAdapter):
 
         The base helper can send a plain-text fallback even after a nonretryable
         failure. Meshtastic already sends plain text, and fallback would replay
-        chunks that the radio may have accepted.
+        chunks that the radio may have accepted. Every stock final comes here
+        and ledger redelivery never does, so text is sent exactly as given,
+        even when it starts with a recovery marker.
         """
+        del reply_to, metadata
         for attempt in range(max_retries + 1):
-            result = await self.send(chat_id, content, reply_to=reply_to, metadata=metadata)
+            result = await self._deliver(chat_id, content, {}, may_be_redelivery=False)
             if result.success or not result.retryable or attempt == max_retries:
                 return result
             await asyncio.sleep(base_delay * 2**attempt)

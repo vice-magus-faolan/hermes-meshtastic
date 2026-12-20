@@ -78,9 +78,11 @@ def test_private_chat_admission_and_no_admin_dispatch(configured_gateway, monkey
         monkeypatch.setattr(subprocess, "Popen", external_action)
         monkeypatch.setattr(asyncio, "create_subprocess_exec", external_action)
         monkeypatch.setattr(asyncio, "create_subprocess_shell", external_action)
-        # Inert sink: records any gateway notice instead of reaching a radio.
+        # Inert sink at both outbound entry points (direct sends and the stock
+        # final-reply hook): records every reply and notice, reaches no radio.
         sent = AsyncMock(return_value=SendResult(success=True, message_id="inert"))
         monkeypatch.setattr(adapter, "send", sent)
+        monkeypatch.setattr(adapter, "_send_with_retry", sent)
 
         def event(sender, text):
             return adapter.build_inbound_event({"sender_node_id": sender, "text": text})
@@ -102,9 +104,13 @@ def test_private_chat_admission_and_no_admin_dispatch(configured_gateway, monkey
             assert await runner._handle_message(admitted) == "offline reply"
             turn.assert_awaited_once()
         external_action.assert_not_called()
-        # Stock notices (v1.0.8 announces a missing home channel) go only to
-        # the admitted peer; nothing ever reaches the stranger.
-        assert {call.args[0] for call in sent.await_args_list} <= {f"node/{PEER}"}
+        # Replies and stock notices (v1.0.8 announces a missing home channel)
+        # go only to the admitted peer; nothing ever reaches the stranger.
+        targets = {
+            call.kwargs["chat_id"] if "chat_id" in call.kwargs else call.args[0]
+            for call in sent.await_args_list
+        }
+        assert targets <= {f"node/{PEER}"}
 
     asyncio.run(exercise())
 

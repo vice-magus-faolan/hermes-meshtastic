@@ -343,6 +343,8 @@ class MeshtasticTransport(abc.ABC):
                 ),
                 timeout=self._send_timeout_seconds,
             )
+        # An HTTP connect timeout means the only request (redirects are never
+        # followed) did not open a connection, so nothing was submitted.
         except (SendNotAttempted, requests.exceptions.ConnectTimeout) as exc:
             self._last_error = f"send not attempted: {exc}"
             raise SendNotAttempted(self._last_error) from exc
@@ -760,12 +762,20 @@ class HttpMeshtasticTransport(MeshtasticTransport):
         to_radio = mesh_pb2.ToRadio(packet=packet)
         body = to_radio.SerializeToString()
         url = urljoin(self._base_url, "api/v1/toradio")
+        # Never follow a redirect: the node has read the packet by the time it
+        # answers, so a later hop could repeat it, and a connect timeout there
+        # would be mistaken for a packet that was never submitted.
         response = client.put(
             url,
             data=body,
             headers={"Content-Type": "application/x-protobuf"},
             timeout=self._send_timeout_seconds,
+            allow_redirects=False,
         )
+        if 300 <= response.status_code < 400:
+            raise RuntimeError(
+                f"http send at {url} was redirected (HTTP {response.status_code}); not followed"
+            )
         if response.status_code >= 400:
             response_body = (response.text or "").strip()
             raise RuntimeError(
