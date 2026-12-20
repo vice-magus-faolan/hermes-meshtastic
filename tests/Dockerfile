@@ -55,7 +55,10 @@ RUN set -eu; \
 
 # The real plugin ships a pyproject.toml, which always makes it a uv workspace
 # member. The metadata-only stand-in above had its requirements met by its own
-# install, so it never ran that solve. Warm it with the real plugin's shape. Run
+# install, so it never ran that solve. Warm it with the real plugin's shape.
+# Online, uv reads GitHub Git metadata over HTTP without cloning, so the solve
+# alone leaves no repository for an offline re-lock; clone core's lock-listed
+# Git sources explicitly with the release's pinned uv. Run
 # as the owner so new cache entries need no recursive chown: this layer holds
 # only the cache delta and the tiny stand-in source; its throwaway home and
 # generation are removed.
@@ -81,6 +84,12 @@ RUN set -eu; \
     /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$plugin" \
         --yes-deps --no-enable </dev/null; \
     /opt/runtime/bin/python -P -m hermes_cli.main plugins enable warm-workspace </dev/null; \
+    /opt/runtime/bin/python -I -c 'import tomllib; lock = tomllib.load(open("/opt/hermes/uv.lock", "rb")); [print(p["name"] + " @ git+" + p["source"]["git"].split("?")[0] + "@" + p["source"]["git"].rpartition("#")[2]) for p in lock["package"] if "git" in p.get("source", {})]' \
+        > "$warm/git-sources.txt"; \
+    uv=$(/opt/runtime/bin/python -P -c 'from pm._uv import _toolchain; print(_toolchain(realize=False)[0])'); \
+    UV_CACHE_DIR=/opt/hermes/uv-cache UV_NO_GITHUB_FAST_PATH=1 UV_PYTHON_DOWNLOADS=never \
+        "$uv" pip compile --no-config --no-deps --universal --python /opt/runtime/bin/python \
+        --output-file /dev/null "$warm/git-sources.txt"; \
     rm -rf "$warm"
 
 ENV PATH=/opt/runtime/bin:/usr/local/bin:/usr/bin:/bin \
