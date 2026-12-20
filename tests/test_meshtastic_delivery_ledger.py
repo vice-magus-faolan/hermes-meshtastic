@@ -9,12 +9,12 @@ redelivery path over the offline SDK, and compare what the radio accepted.
 import asyncio
 import time
 from functools import partial
+from importlib import import_module
 from threading import Event
 
 import pytest
 from gateway.config import Platform, load_gateway_config
 from gateway.delivery_ledger import (
-    RECONNECTED_MARKER,
     RECOVERED_MARKER,
     compute_obligation_id,
     pending_retries,
@@ -173,53 +173,207 @@ def test_final_reply_ledger_never_replays(native_adapter, tmp_path, monkeypatch,
     asyncio.run(exercise())
 
 
-def test_recovered_reply_is_sent_only_for_its_own_unsent_destination(native_adapter):
-    radio = _Radio("none")
-    chunks = _chunks("destination")
-    reply = "".join(text for text, *_ in chunks)
+class _Finals:
+    """Ledgered finals on one connected adapter, recorded against one inert radio."""
+
+    def __init__(self, adapter, transport, monkeypatch, radio):
+        self.adapter, self.transport, self.monkeypatch, self.radio = (
+            adapter, transport, monkeypatch, radio
+        )
+        monkeypatch.setattr(
+            adapter, "_send_with_retry", partial(adapter._send_with_retry, base_delay=0.01)
+        )
+
+    async def send(self, text, message_id, *, link_down=False, peer=_PEER_ID):
+        """Send ``text`` as the stock final answering a new inbound message."""
+        if link_down:  # Every inline attempt is refused before the SDK is called.
+            _Link(self.transport, self.monkeypatch, refusals=3)
+        event = self.adapter.build_inbound_event(
+            {"sender_node_id": peer, "text": f"ask {message_id}", "id": message_id}
+        )
+        result, used = await self.adapter.send_final_ledgered(
+            event, f"meshtastic-ledger-test:{message_id}", text, {}, reply_to=None
+        )
+        assert used is self.adapter
+        return result
+
+    def chunks(self, text, destination=_PEER_ID):
+        module = import_module(type(self.adapter).__module__)
+        pieces = module._chunk_text(module._coerce_plain_text(text), 200)
+        return [(piece, destination, 0) for piece in pieces]
+
+
+def _finals_case(native_adapter, tmp_path, monkeypatch, fault="none"):
+    radio, client = _Radio(fault), _offline_client()
+    adapter, transport = native_adapter(
+        lambda *_: client, text_chunk_bytes=200, chunk_delay_seconds=0.01
+    )
+    monkeypatch.setattr(client, "sendText", radio.send)
+    # One ledger store per case; switched only after PM-backed adapter creation.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    return _Finals(adapter, transport, monkeypatch, radio)
+
+
+def _reply(tag):
+    return "".join(text for text, *_ in _chunks(tag))
+
+
+@pytest.mark.parametrize("unsent_twin", [False, True], ids=["alone", "beside-unsent-twin"])
+def test_fresh_final_with_literal_marker_text_arrives_intact(
+    native_adapter, tmp_path, monkeypatch, unsent_twin
+):
+    """A reply that merely starts with marker text is not a recovery and spends no proof."""
+    finals = _finals_case(native_adapter, tmp_path, monkeypatch)
+    reply = _reply("twin")
+    literal = RECOVERED_MARKER + reply
 
     async def exercise():
-        client = _offline_client()
-        adapter, transport = native_adapter(
-            lambda *_: client, text_chunk_bytes=200, chunk_delay_seconds=0.01
-        )
-        client.sendText = radio.send
-        assert await adapter.connect()
-        refused = {"error": None}
+        assert await finals.adapter.connect()
         try:
-            link_down = transport.ensure_connected
-
-            async def refuse():
-                return False
-
-            transport.ensure_connected = refuse
-            unsent = await adapter.send(f"node/{_PEER_ID}", reply)
-            assert unsent.success is False and unsent.retryable is True
-            transport.ensure_connected = link_down
-            assert radio.attempted == []
-
-            # Identical text to another destination was never proven unsent.
-            other = await adapter.send(f"node/{_OTHER_PEER_ID}", RECONNECTED_MARKER + reply)
-            assert other.success is False and other.retryable is False
-            assert other.raw_response["outcome"] == "replay_refused"
-            refused["error"] = other.error
-            assert radio.attempted == []
-
-            recovered = await adapter.send(f"node/{_PEER_ID}", RECOVERED_MARKER + reply)
-            assert recovered.success is True
-            assert radio.attempted == radio.accepted == chunks
-
-            # Once on air, no marked copy may follow.
-            again = await adapter.send(f"node/{_PEER_ID}", RECONNECTED_MARKER + reply)
-            assert again.success is False and again.raw_response["outcome"] == "replay_refused"
-
-            # Ordinary sends are unaffected, including identical content elsewhere.
-            plain = await adapter.send(f"node/{_OTHER_PEER_ID}", reply)
-            assert plain.success is True
-            assert radio.accepted == chunks + _chunks("destination", _OTHER_PEER_ID)
+            if unsent_twin:
+                assert (await finals.send(reply, "twin", link_down=True)).retryable is True
+            assert (await finals.send(literal, "literal")).success is True
+            assert finals.radio.accepted == finals.chunks(literal)
+            claimed, redelivered = await _redeliver_due(finals.adapter)
+            # Only the genuinely unsent twin is owed, and it is still delivered once.
+            assert len(claimed) == redelivered == int(unsent_twin)
+            expected = finals.chunks(literal) + finals.chunks(reply) * unsent_twin
+            assert finals.radio.attempted == finals.radio.accepted == expected
+            assert _owned_retry_due() == []
         finally:
-            await adapter.disconnect()
-        return refused["error"]
+            await finals.adapter.disconnect()
+
+    asyncio.run(exercise())
+
+
+# Two ledgered finals with byte-identical text to one peer, in order: proven
+# unsent (link down), sent, or partially on air (the second SDK submission
+# resets). Recovery owes exactly one copy per proven-unsent final.
+_IDENTICAL = {
+    "unsent+unsent": ("link-down", "link-down"),
+    "unsent+sent": ("link-down", "sent"),
+    "partial+unsent": ("partial", "link-down"),
+    "unsent+partial": ("link-down", "partial"),
+}
+
+
+@pytest.mark.parametrize("case", list(_IDENTICAL))
+def test_identical_replies_are_recovered_per_obligation(
+    native_adapter, tmp_path, monkeypatch, case
+):
+    outcomes = _IDENTICAL[case]
+    fault = "partial-reset" if "partial" in outcomes else "none"
+    finals = _finals_case(native_adapter, tmp_path, monkeypatch, fault)
+    reply = _reply("same")
+
+    async def exercise():
+        assert await finals.adapter.connect()
+        try:
+            for index, outcome in enumerate(outcomes):
+                result = await finals.send(reply, f"same-{index}", link_down=outcome == "link-down")
+                assert result.success is (outcome == "sent")
+            before = list(finals.radio.accepted)
+            claimed, redelivered = await _redeliver_due(finals.adapter)
+            assert len(claimed) == len(outcomes) - outcomes.count("sent")
+            assert redelivered == outcomes.count("link-down")
+            assert finals.radio.accepted == before + finals.chunks(reply) * redelivered
+            # A partial final stays truthfully owed; nothing it sent is repeated.
+            assert len(_owned_retry_due()) == outcomes.count("partial")
+        finally:
+            await finals.adapter.disconnect()
+
+    asyncio.run(exercise())
+
+
+def test_identical_text_to_another_destination_is_not_recovered(
+    native_adapter, tmp_path, monkeypatch
+):
+    finals = _finals_case(native_adapter, tmp_path, monkeypatch, "partial-reset")
+    reply = _reply("destination")
+
+    async def exercise():
+        assert await finals.adapter.connect()
+        try:
+            await finals.send(reply, "to-peer", link_down=True)
+            await finals.send(reply, "to-other", peer=_OTHER_PEER_ID)  # partially on air
+            before = list(finals.radio.accepted)
+            claimed, redelivered = await _redeliver_due(finals.adapter)
+            assert len(claimed) == 2 and redelivered == 1
+            assert finals.radio.accepted == before + finals.chunks(reply)
+        finally:
+            await finals.adapter.disconnect()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("fault", ["link-down", "partial-reset"])
+@pytest.mark.parametrize("successor", ["replacement-adapter", "restart"])
+def test_recovery_after_the_sending_adapter_is_gone(
+    native_adapter, tmp_path, monkeypatch, fault, successor
+):
+    finals = _finals_case(native_adapter, tmp_path, monkeypatch, fault)
+    reply = _reply(fault)
+    expected = int(fault == "link-down" and successor == "replacement-adapter")
+
+    async def exercise():
+        assert await finals.adapter.connect()
+        await finals.send(reply, "gone", link_down=fault == "link-down")
+        await finals.adapter.disconnect()
+        if successor == "restart":  # A new process remembers nothing this one proved.
+            module = import_module(type(finals.adapter).__module__)
+            monkeypatch.setattr(module, "_KNOWN_UNSENT", module._KnownUnsentReplies())
+        client = _offline_client()
+        client.sendText = finals.radio.send
+        replacement, _ = native_adapter(lambda *_: client, text_chunk_bytes=200)
+        assert await replacement.connect()
+        try:
+            before = list(finals.radio.attempted)
+            _, redelivered = await _redeliver_due(replacement)
+            assert redelivered == expected
+            assert finals.radio.attempted == before + finals.chunks(reply) * expected
+            assert len(_owned_retry_due()) == 1 - expected
+        finally:
+            await replacement.disconnect()
+
+    asyncio.run(exercise())
+
+
+def test_direct_send_of_marker_text_matches_a_stock_redelivery(
+    native_adapter, tmp_path, monkeypatch
+):
+    """Residual: stock gives send() no provenance, so a direct marked send is refused.
+
+    The gateway's redelivery call and a direct caller's call are argument for
+    argument identical. Only a final the adapter itself proved unsent is resent.
+    """
+    finals = _finals_case(native_adapter, tmp_path, monkeypatch, "partial-reset")
+    reply = _reply("direct")
+    calls = []
+
+    async def exercise():
+        assert await finals.adapter.connect()
+        try:
+            await finals.send(reply, "direct")  # partially on air
+            send = finals.adapter.send
+
+            async def spy(*args, **kwargs):
+                calls.append((args, kwargs))
+                return await send(*args, **kwargs)
+
+            monkeypatch.setattr(finals.adapter, "send", spy)
+            claimed, redelivered = await _redeliver_due(finals.adapter)
+            assert len(claimed) == 1 and redelivered == 0
+            marker = claimed[0].get("marker", RECOVERED_MARKER)
+            direct = {"chat_id": f"node/{_PEER_ID}", "content": marker + reply, "metadata": None}
+            assert calls == [((), direct)]
+            attempted = list(finals.radio.attempted)
+            refused = await send(**direct)
+            assert refused.success is False and refused.retryable is False
+            assert refused.raw_response["outcome"] == "replay_refused"
+            assert finals.radio.attempted == attempted
+            return refused.error
+        finally:
+            await finals.adapter.disconnect()
 
     error = asyncio.run(exercise())
     # The refusal must not look like a dead chat, a flood or a reconnect-only error.

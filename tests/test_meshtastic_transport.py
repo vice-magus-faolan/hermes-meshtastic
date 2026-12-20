@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import requests
+import requests.adapters
 import pytest
 
 from meshtastic.protobuf import mesh_pb2, portnums_pb2
@@ -113,9 +116,16 @@ class _FakeHttpSession:
         data: bytes,
         headers: dict[str, str],
         timeout: float,
+        allow_redirects: bool = True,
     ) -> _FakeResponse:
         self.put_calls.append(
-            {"url": url, "data": data, "headers": headers, "timeout": timeout}
+            {
+                "url": url,
+                "data": data,
+                "headers": headers,
+                "timeout": timeout,
+                "allow_redirects": allow_redirects,
+            }
         )
         return _FakeResponse(204)
 
@@ -664,6 +674,7 @@ def test_http_send_uses_official_toradio_protobuf_put_contract() -> None:
         assert call["url"] == "http://mesh.local/mesh/api/v1/toradio"
         assert call["headers"] == {"Content-Type": "application/x-protobuf"}
         assert call["timeout"] == transport._send_timeout_seconds
+        assert call["allow_redirects"] is False
 
         to_radio = mesh_pb2.ToRadio()
         to_radio.ParseFromString(cast(bytes, call["data"]))
@@ -676,6 +687,104 @@ def test_http_send_uses_official_toradio_protobuf_put_contract() -> None:
         await transport.disconnect()
 
     asyncio.run(_scenario())
+
+
+class _ToRadioServer(ThreadingHTTPServer):
+    """Inert loopback node: healthy GET; every PUT body is read, then redirected."""
+
+    def __init__(self) -> None:
+        self.bodies: list[bytes] = []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - http.server hook
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_PUT(self) -> None:  # noqa: N802 - http.server hook
+                server.bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(307)
+                self.send_header("Location", f"{_REDIRECT_HOP}/api/v1/toradio")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/"
+
+
+_REDIRECT_HOP = "http://redirect-hop.invalid"
+
+
+class _ConnectTimeoutHop(requests.adapters.HTTPAdapter):
+    """A hop whose TCP connect never completes; records every request routed to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[str] = []
+
+    def send(self, request: requests.PreparedRequest, **kwargs: object) -> requests.Response:
+        del kwargs
+        self.requests.append(f"{request.method} {request.url}")
+        raise requests.exceptions.ConnectTimeout("inert hop: connect timed out", request=request)
+
+
+@pytest.mark.parametrize("hop", ["first", "redirect"])
+def test_http_connect_timeout_is_unsent_only_before_any_submission(hop: str) -> None:
+    """A PUT already read by the node must never be reported as not attempted."""
+
+    server = _ToRadioServer()
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    timeout_hop = _ConnectTimeoutHop()
+
+    async def _scenario() -> SimpleNamespace:
+        session = requests.Session()
+        transport = HttpMeshtasticTransport(
+            server.url, session_factory=lambda: session, keepalive_enabled=False
+        )
+        meshtastic = adapter.MeshtasticAdapter(
+            cfg(_base_http_extra(server.url)), transport=transport
+        )
+        assert await meshtastic.connect() is True
+        session.mount(server.url if hop == "first" else _REDIRECT_HOP, timeout_hop)
+        try:
+            return SimpleNamespace(result=await meshtastic.send("node/!89abcdef", "hello"))
+        finally:
+            await meshtastic.disconnect()
+
+    try:
+        outcome = asyncio.run(_scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(5)
+
+    result = outcome.result
+    assert result.success is False
+    if hop == "first":
+        # Positive control: the connection never opened, so nothing was submitted.
+        assert server.bodies == [] and len(timeout_hop.requests) == 1
+        assert result.retryable is True and result.raw_response["outcome"] == "failed"
+        return
+    # The node read the whole packet. Its fate is unknown, and no hop follows.
+    assert len(server.bodies) == 1 and timeout_hop.requests == []
+    assert result.retryable is False
+    assert result.raw_response["outcome"] == "indeterminate"
+    assert result.raw_response["sent_chunks"] == 0
+
+
+def _base_http_extra(url: str) -> dict[str, object]:
+    return {
+        "transport": "http",
+        "http_base_url": url,
+        "dm_policy": "allowlist",
+        "dm_allowlist": ["!89ABCDEF"],
+        "group_policy": "disabled",
+    }
 
 
 def test_http_keepalive_5xx_triggers_reconnect() -> None:
