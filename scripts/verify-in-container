@@ -11,7 +11,7 @@ actual_python=$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.ver
 [[ $actual_python == "$expected_python" ]]
 
 # Stage the unmodified stock release the way its own installer lays it out.
-git clone --quiet --depth 1 --branch "v$expected_hermes" \
+git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$expected_hermes" \
     https://github.com/NousResearch/hermes-agent.git /opt/hermes
 actual_commit=$(git -C /opt/hermes rev-parse HEAD)
 if [[ $actual_commit != "$expected_commit" ]]; then
@@ -24,8 +24,18 @@ cd /opt/hermes
 /usr/local/bin/python -m pm.build_env --source /opt/hermes --requirements /scratch/requirements.txt \
     --lock /opt/hermes/uv.lock --out /opt/runtime/venv --cache /opt/hermes/uv-cache
 ln -s /opt/runtime/venv /opt/hermes/.venv
-[[ $(command -v python) == /opt/runtime/venv/bin/python ]]
-[[ -z $(git -C /opt/hermes status --porcelain=v1 --untracked-files=no) ]]
+hash -r  # forget the base interpreter looked up before the runtime existed
+runtime_python=$(command -v python)
+if [[ $runtime_python != /opt/runtime/venv/bin/python ]]; then
+    printf 'python resolves to %s, not the staged runtime\n' "$runtime_python" >&2
+    exit 1
+fi
+# Staging must leave the tagged sources byte-for-byte stock.
+stock_changes=$(git -C /opt/hermes status --porcelain=v1 --untracked-files=no)
+if [[ -n $stock_changes ]]; then
+    printf 'Staging modified stock Hermes:\n%s\n' "$stock_changes" >&2
+    exit 1
+fi
 
 cd /source
 # The native CLI must report the requested release too (metadata can lag a tag).
