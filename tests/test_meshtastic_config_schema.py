@@ -155,10 +155,13 @@ def test_validate_config_result_shape() -> None:
     assert bad.errors
 
 
-def test_adapter_validate_config_and_is_connected_fail_closed() -> None:
+def test_adapter_is_connected_reports_configuration_and_fails_closed() -> None:
+    # Hermes reads is_connected as "configured"; it must not depend on a live link.
     config = cfg(valid_serial_extra())
     assert adapter.validate_config(config) is True
-    assert adapter.is_connected(config) is False
+    assert adapter.is_connected(config) is True
+    for extra in ({}, {"transport": "serial"}, {"transport": "tcp"}):
+        assert adapter.is_connected(cfg(extra)) is False
 
 
 def test_requirements_report_missing_sdk(monkeypatch, caplog):

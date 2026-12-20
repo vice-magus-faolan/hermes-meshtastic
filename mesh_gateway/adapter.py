@@ -536,18 +536,19 @@ def validate_config(config: Any) -> bool:
 
 
 def is_connected(config: Any) -> bool:
-    """Conservative status hook for static platform inspection.
+    """PlatformEntry hook: has the operator configured a usable transport?
 
-    ``is_connected`` is called without adapter runtime state in many contexts.
-    We validate config for operator feedback but return ``False`` unless the
-    live adapter instance reports transport state via ``probe()``.
+    Hermes reads this as "configured", not as live link state: it gates env-only
+    enablement and ``get_connected_platforms``, so False here keeps the gateway
+    from ever starting the adapter. Live link health is reported by ``probe()``.
     """
 
     try:
         parse_config(config)
     except ConfigValidationError as exc:
-        logger.debug("Meshtastic is_connected config parse failed: %s", exc)
-    return False
+        logger.debug("Meshtastic is not configured: %s", exc)
+        return False
+    return True
 
 
 def _env_enablement() -> dict | None:

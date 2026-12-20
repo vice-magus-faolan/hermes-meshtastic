@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from gateway.config import Platform, load_gateway_config
+from gateway.platforms.base import SendResult
 from gateway.run import GatewayRunner
 from hermes_cli.config import load_config
 from hermes_cli.tools_config import _get_platform_tools
@@ -54,6 +55,8 @@ platform_toolsets:
         platform = Platform(PLATFORM)
         configured = gateway_config.platforms[platform]
         assert configured.enabled and configured.extra["tcp_host"] == "127.0.0.1"
+        # The gateway starts only connected (configured) platforms.
+        assert platform in gateway_config.get_connected_platforms()
         adapter = registered_platform.create_adapter(PLATFORM, configured)
         assert adapter is not None
         assert adapter._cfg.dm_allowlist == (PEER,)
@@ -75,7 +78,9 @@ def test_private_chat_admission_and_no_admin_dispatch(configured_gateway, monkey
         monkeypatch.setattr(subprocess, "Popen", external_action)
         monkeypatch.setattr(asyncio, "create_subprocess_exec", external_action)
         monkeypatch.setattr(asyncio, "create_subprocess_shell", external_action)
-        monkeypatch.setattr(adapter, "send", AsyncMock(side_effect=AssertionError("no live send")))
+        # Inert sink: records any gateway notice instead of reaching a radio.
+        sent = AsyncMock(return_value=SendResult(success=True, message_id="inert"))
+        monkeypatch.setattr(adapter, "send", sent)
 
         def event(sender, text):
             return adapter.build_inbound_event({"sender_node_id": sender, "text": text})
@@ -86,6 +91,7 @@ def test_private_chat_admission_and_no_admin_dispatch(configured_gateway, monkey
         await runner._handle_message(event(PEER, "/update"))
         turn.assert_not_awaited()
         external_action.assert_not_called()
+        sent.assert_not_awaited()
 
         # Ordinary conversation and a mention of a command are both chat.
         for text in ("hello", "Please explain what the text /update means."):
@@ -96,6 +102,9 @@ def test_private_chat_admission_and_no_admin_dispatch(configured_gateway, monkey
             assert await runner._handle_message(admitted) == "offline reply"
             turn.assert_awaited_once()
         external_action.assert_not_called()
+        # Stock notices (v1.0.8 announces a missing home channel) go only to
+        # the admitted peer; nothing ever reaches the stranger.
+        assert {call.args[0] for call in sent.await_args_list} <= {f"node/{PEER}"}
 
     asyncio.run(exercise())
 

@@ -92,16 +92,10 @@ def _owned_retry_due():
     return [row for row in pending_retries() if row["platform"] == "meshtastic"]
 
 
-@pytest.fixture
-def ledger_home(tmp_path, monkeypatch):
-    # One ledger store per case: no row from another case can be claimed here.
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-
-
 @pytest.mark.parametrize(
     "fault", ["none", "not-attempted", "link-down", "partial-reset", "late-timeout"]
 )
-def test_final_reply_ledger_never_replays(native_adapter, ledger_home, monkeypatch, fault):
+def test_final_reply_ledger_never_replays(native_adapter, tmp_path, monkeypatch, fault):
     radio, chunks = _Radio(fault), _chunks(fault)
     reply = "".join(text for text, *_ in chunks)
 
@@ -116,6 +110,9 @@ def test_final_reply_ledger_never_replays(native_adapter, ledger_home, monkeypat
         )
         if fault == "late-timeout":
             transport._send_timeout_seconds = 0.05
+        # One ledger store per case, so no row from another case can be claimed.
+        # Switched only after PM-backed adapter creation, which reads the home.
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
         assert await adapter.connect()
         # not-attempted: one refusal, the inline retry then sends. link-down:
         # every inline attempt is refused, so only the ledger can deliver it.
