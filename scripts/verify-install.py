@@ -103,7 +103,11 @@ def main():
     cli("install", repo.as_uri(), "--yes-deps", "--no-enable")
     verify_checkout(installed, first)
     run(sys.executable, "-P", SOURCE / "scripts" / "verify-installed.py", "disabled", PYTHON_MINOR)
-    cli("enable", KEY)
+    try:
+        cli("enable", KEY)
+    except subprocess.CalledProcessError:
+        report_uv_caches(machine_cache)
+        raise
     check_enabled(selected_python())
 
     marker = "\nOffline update fixture marker.\n"
@@ -121,6 +125,19 @@ def main():
     run_installed(python, "-m", "hermes_cli.main", "plugins", "doctor", installed, "--ci")
     check_enabled(python)
     run_installed(python, "-m", "pytest", "-ra", "-p", "no:cacheprovider", "tests", cwd=SOURCE)
+
+
+def report_uv_caches(machine_cache):
+    # Bounded evidence for an offline admission failure: which uv caches exist
+    # and which Git sources they hold. Names only; no file contents.
+    print(f"uv machine cache {machine_cache} -> {machine_cache.resolve()}", file=sys.stderr)
+    for root in (CORE, SCRATCH):
+        for git_dir in sorted(root.rglob("git-v*")):
+            if not git_dir.is_dir() or git_dir.is_relative_to(SCRATCH / "source"):
+                continue
+            for kind in ("db", "checkouts"):
+                names = sorted(p.name for p in (git_dir / kind).glob("*"))
+                print(f"uv {git_dir}/{kind}: {names[:40]}", file=sys.stderr)
 
 
 def check_enabled(python):
