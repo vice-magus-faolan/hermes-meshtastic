@@ -81,6 +81,14 @@ RUN set -eu; \
     /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$warm/plugin" \
         --yes-deps --no-enable </dev/null; \
     /opt/runtime/bin/python -P -m hermes_cli.main plugins enable warm-workspace </dev/null; \
+    want=$(grep -c '^source = { git = ' /opt/hermes/uv.lock); \
+    have=$(find /opt/hermes/uv-cache/git-v1/db -mindepth 1 -maxdepth 1 | wc -l); \
+    url=$(find /opt/hermes/uv-cache -maxdepth 5 -path '*kittentts*' -print -quit); \
+    echo "warm: lock git sources $want, cached git $have, kittentts ${url:-missing}"; \
+    if [ "$have" -lt "$want" ] || [ -z "$url" ]; then \
+        find "$warm" /opt/hermes/uv-cache -maxdepth 6 -type d -name 'git-v*' -print; \
+        find "$warm/home" -maxdepth 2 -print | head -40; exit 1; \
+    fi; \
     rm -rf "$warm"
 
 ENV PATH=/opt/runtime/bin:/usr/local/bin:/usr/bin:/bin \
