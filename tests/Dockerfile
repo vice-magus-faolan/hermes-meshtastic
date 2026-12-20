@@ -53,6 +53,36 @@ RUN set -eu; \
     rm -rf "$warm"; \
     chown -R 65532:65532 /opt/hermes
 
+# The real plugin ships a pyproject.toml, which always makes it a uv workspace
+# member, and that solve preloads every Git and URL source in core's universal
+# lock. The metadata-only stand-in above had its requirements met by its own
+# install, so it never ran that solve. Warm it with the real plugin's shape. Run
+# as the owner so new cache entries need no recursive chown: this layer holds
+# only the cache delta, and the throwaway home and its generation are removed.
+USER 65532:65532
+RUN set -eu; \
+    warm=$(mktemp -d /tmp/warm.XXXXXX); mkdir -p "$warm/home/cache" "$warm/plugin"; \
+    ln -s /opt/hermes/uv-cache "$warm/home/cache/uv"; \
+    printf '%s\n' 'name: warm-workspace' 'version: 0.0.0' 'manifest_version: 2' 'api_version: 1' \
+        'description: Test-image workspace cache warm-up.' 'python_dependencies:' \
+        '  - "meshtastic>=2.7,<3"' '  - "pypubsub>=4,<5"' '  - "requests>=2.31,<3"' \
+        > "$warm/plugin/plugin.yaml"; \
+    printf '%s\n' '[project]' 'name = "warm-workspace"' 'version = "0.0.0"' \
+        'requires-python = ">=3.11"' \
+        'dependencies = ["meshtastic>=2.7,<3", "requests>=2.31,<3", "pypubsub>=4,<5"]' \
+        '[tool.setuptools]' 'packages = []' > "$warm/plugin/pyproject.toml"; \
+    printf 'def register(ctx):\n    pass\n' > "$warm/plugin/__init__.py"; \
+    git -C "$warm/plugin" init --quiet --initial-branch=main; \
+    git -C "$warm/plugin" add --all; \
+    git -C "$warm/plugin" -c user.name=warm -c user.email=warm@example.invalid \
+        commit --quiet -m warm; \
+    export HOME="$warm" XDG_CACHE_HOME="$warm/xdg" HERMES_HOME="$warm/home" \
+        PYTHONPATH=/opt/hermes PYTHONDONTWRITEBYTECODE=1; \
+    /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$warm/plugin" \
+        --yes-deps --no-enable </dev/null; \
+    /opt/runtime/bin/python -P -m hermes_cli.main plugins enable warm-workspace </dev/null; \
+    rm -rf "$warm"
+
 ENV PATH=/opt/runtime/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONPATH=/opt/hermes:/opt/check-tools PYTHONDONTWRITEBYTECODE=1 \
     HOME=/scratch HERMES_HOME=/scratch/hermes TMPDIR=/scratch \
