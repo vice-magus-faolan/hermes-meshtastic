@@ -10,9 +10,11 @@ This adapter implements V0 transport lifecycle and message handling:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import logging
 import os
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
@@ -56,6 +58,60 @@ class InboundRoute:
 
 class _IgnoredInboundPayload(ValueError):
     """Raised for valid Meshtastic packets that should not enter Hermes chat routing."""
+
+
+_REPLAY_REFUSED = "meshtastic did not resend a recovered reply: it may already be on air"
+# Gateway delivery-ledger prefixes for a redelivery that "may be a duplicate".
+_RECOVERY_MARKER_NAMES = ("RECOVERED_MARKER", "RECONNECTED_MARKER", "FLOOD_MARKER")
+
+
+def _strip_recovery_marker(content: Any) -> str | None:
+    """Return the original reply when ``content`` is a marked ledger redelivery."""
+
+    if not isinstance(content, str):
+        return None
+    try:
+        ledger = importlib.import_module("gateway.delivery_ledger")
+    except ImportError:
+        return None
+    for name in _RECOVERY_MARKER_NAMES:
+        marker = getattr(ledger, name, None)
+        if isinstance(marker, str) and marker and content.startswith(marker):
+            return content[len(marker):]
+    return None
+
+
+class _KnownUnsentReplies:
+    """Replies this process proved never reached the radio, per destination.
+
+    Shared by every adapter instance in the process, because the gateway can
+    redeliver on a replacement adapter. Bounded; a restart forgets everything,
+    which only makes recovery refuse more.
+    """
+
+    def __init__(self, limit: int = 64) -> None:
+        self._limit = limit
+        self._entries: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+    @staticmethod
+    def _key(destination: str, text: str) -> tuple[str, str]:
+        return destination, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def add(self, destination: str, text: str) -> None:
+        key = self._key(destination, text)
+        self._entries[key] = None
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._limit:
+            self._entries.popitem(last=False)
+
+    def discard(self, destination: str, text: str) -> None:
+        self._entries.pop(self._key(destination, text), None)
+
+    def contains(self, destination: str, text: str) -> bool:
+        return self._key(destination, text) in self._entries
+
+
+_KNOWN_UNSENT = _KnownUnsentReplies()
 
 
 class MeshtasticAdapter(BasePlatformAdapter):
@@ -302,11 +358,38 @@ class MeshtasticAdapter(BasePlatformAdapter):
                 retryable=False,
             )
 
+        # Gateway recovery prefixes a may-be-duplicate marker. Meshtastic resends
+        # only content this process proved never reached the radio, and then
+        # without the marker, so a recovered reply cannot repeat airtime.
+        recovered = _strip_recovery_marker(content)
         try:
-            text = _coerce_plain_text(content)
+            text = _coerce_plain_text(content if recovered is None else recovered)
             chunks = _chunk_text(text, self._cfg.text_chunk_bytes)
         except ValueError as exc:
             return SendResult(success=False, error=str(exc), retryable=False)
+
+        if recovered is not None and not _KNOWN_UNSENT.contains(target.canonical, text):
+            logger.warning(
+                "Meshtastic recovery not resent to %s: the reply may already be on air",
+                target.canonical,
+            )
+            return SendResult(
+                success=False,
+                error=_REPLAY_REFUSED,
+                retryable=False,
+                raw_response={"outcome": "replay_refused", "sent_chunks": 0},
+            )
+
+        # From the first submission on, the reply is no longer known to be
+        # unsent. Only a send proven to have reached nothing restores that.
+        _KNOWN_UNSENT.discard(target.canonical, text)
+        result = await self._send_chunks(target, chunks)
+        if result.retryable:
+            _KNOWN_UNSENT.add(target.canonical, text)
+        return result
+
+    async def _send_chunks(self, target: Any, chunks: list[str]) -> SendResult:
+        """Submit chunks in order; stop at the first failure and say what is known."""
 
         receipts: list[dict[str, Any]] = []
 

@@ -4,7 +4,7 @@ A native Hermes gateway plugin for short, plain-text Meshtastic conversations. U
 
 ## Install a versioned copy
 
-This plugin targets Hermes v0.23.6. With the target profile's gateway stopped, install a trusted revision of the plugin repository using Hermes rather than linking a checkout or installing packages into its virtualenv by hand:
+This plugin targets stock Hermes v1.0.8 and is also tested on v1.0.7 and v0.23.6. With the target profile's gateway stopped, install a trusted revision of the plugin repository using Hermes rather than linking a checkout or installing packages into its virtualenv by hand:
 
 ```sh
 hermes -p <profile> plugins install <trusted-Git-URL> --ref <reviewed-commit> --no-enable
@@ -36,10 +36,10 @@ For YAML-backed configuration, keep `MESHTASTIC_DM_ALLOWLIST` in the gateway env
 
 ## Connection and delivery
 
-A TCP probe uses the SDK link state, not cached node entries. Following link loss the adapter tries a bounded reconnect. Check the transport mode, address, last probe error, and reconnect count before changing configuration. A successful send means the local transport accepted the message, not that a peer received or read it. An uncertain send may have arrived: the adapter does not automatically replay partial or uncertain replies.
+A TCP probe uses the SDK link state, not cached node entries. Following link loss the adapter tries a bounded reconnect. Check the transport mode, address, last probe error, and reconnect count before changing configuration. A successful send means the local transport accepted the message, not that a peer received or read it. An uncertain send may have arrived: the adapter does not automatically replay partial or uncertain replies. Hermes' delivery ledger redelivers failed final replies with a "may be a duplicate" notice. Meshtastic sends such a redelivery only when this gateway process proved that the original never reached the radio, and then sends the original text once, without the notice. Any other redelivery is refused and stays recorded as failed. After a gateway restart the adapter no longer has that proof, so marked redeliveries are refused.
 
 Text is for display. The default is 180 UTF-8 bytes per chunk, with a hard ceiling of 200 and 1.5 seconds between chunks by default. Normalization and trimming at chunk boundaries may lose whitespace even when every chunk arrives in order. The plugin does not provide message framing, reassembly, media, MQTT, or pairing.
 
 ## Verify a committed revision
 
-On Linux with Docker, Git, Bash and GNU `timeout`, run `bash scripts/verify` from the checkout. It builds the official Hermes v0.23.6 test runtime and prepares dependencies in the image, which requires network access. It then runs native PM installation and update, validation, Doctor and pytest in a separate network-denied container against the printed commit. Docker gets no live profile, credentials or radio device. CI runs the same command for Python 3.11 through 3.14. A passing offline run is not proof of RF delivery.
+On Linux with Docker, Git, Bash and GNU `timeout`, run `bash scripts/verify [python] [hermes]` from a clean checkout (default Python 3.14, Hermes 1.0.8; also 1.0.7 and 0.23.6). It uses a small tool image from `tests/Dockerfile`; set `VERIFY_IMAGE` to reuse a compatible local image. In one disposable non-root container with network access, it clones the pinned stock release and checks the tag's commit. It builds the runtime with the release's own package manager in tmpfs. Then it runs native PM install, enable and update from the committed archive, validation, both Doctor checks and pytest. Docker gets no host mounts, live profile, credentials or radio device. CI runs v1.0.8 on Python 3.11 through 3.14 and v1.0.7 and v0.23.6 on Python 3.14. A passing run is not proof of RF delivery.

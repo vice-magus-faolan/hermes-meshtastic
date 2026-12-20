@@ -78,6 +78,7 @@ Define an implementation-ready V0 contract for a Hermes-native Meshtastic platfo
 - Delivery errors include chunk index and chunk count context.
 - Retry only when submission is known not to have started and no earlier chunk was accepted.
 - Never replay the whole reply or send a fallback after a partial or uncertain submission.
+- Gateway ledger redeliveries carry a "may be a duplicate" marker. Send one only when this process proved the original reached nothing, and then send the original text without the marker. Refuse every other marked redelivery without touching the radio, and report a non-retryable failure.
 - Local transport acceptance is not evidence of radio reception or that anyone read the reply.
 
 8) Observability
