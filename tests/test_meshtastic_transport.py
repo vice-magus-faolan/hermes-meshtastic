@@ -2,17 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import requests
+import requests.adapters
 import pytest
 
 from meshtastic.protobuf import mesh_pb2, portnums_pb2
 
-from plugins.platforms.meshtastic import adapter
-from plugins.platforms.meshtastic.transport import (
+from mesh_gateway import adapter
+from mesh_gateway.transport import (
     HttpMeshtasticTransport,
     MeshtasticTransport,
     SendOutcomeIndeterminate,
@@ -24,7 +28,6 @@ from tests.meshtastic_harness import (
     StubAdapterTransport,
     StubSendTransport,
     cfg,
-    group_payload,
     valid_serial_extra,
     valid_tcp_extra,
 )
@@ -113,9 +116,16 @@ class _FakeHttpSession:
         data: bytes,
         headers: dict[str, str],
         timeout: float,
+        allow_redirects: bool = True,
     ) -> _FakeResponse:
         self.put_calls.append(
-            {"url": url, "data": data, "headers": headers, "timeout": timeout}
+            {
+                "url": url,
+                "data": data,
+                "headers": headers,
+                "timeout": timeout,
+                "allow_redirects": allow_redirects,
+            }
         )
         return _FakeResponse(204)
 
@@ -168,7 +178,17 @@ class _FakeSerialClient:
 class _FakeTcpClient(_FakeSerialClient):
     def __init__(self) -> None:
         super().__init__()
+        self.isConnected = Event()
+        self.isConnected.set()
         self.nodes = {"!43b64008": {"num": 1136017416}}
+
+
+def _sdk_broadcast(text: str) -> dict[str, object]:
+    return {
+        "from": 0x89ABCDEF,
+        "to": 0xFFFFFFFF,
+        "decoded": {"portnum": "TEXT_MESSAGE_APP", "text": text},
+    }
 
 
 def test_transport_connect_disconnect_success() -> None:
@@ -323,10 +343,11 @@ def test_serial_transport_subscribes_inbound_pubsub_packets() -> None:
         assert topic == "meshtastic.receive"
         assert callable(callback)
 
-        callback(group_payload(text="bridge me", sender="89ABCDEF"), fake_client)
+        packet = _sdk_broadcast("bridge me")
+        callback(packet, fake_client)
         await asyncio.wait_for(delivered.wait(), timeout=1.0)
 
-        assert received == [group_payload(text="bridge me", sender="89ABCDEF")]
+        assert received == [dict(packet, is_group=True, channel_index=0)]
 
         await transport.disconnect()
         assert fake_pubsub.subscriptions == []
@@ -359,13 +380,14 @@ def test_serial_transport_ignores_packets_from_other_interface() -> None:
         callback, _topic = fake_pubsub.subscriptions[0]
         assert callable(callback)
 
-        callback(group_payload(text="ignore me", sender="89ABCDEF"), other_client)
+        callback(_sdk_broadcast("ignore me"), other_client)
         await asyncio.sleep(0.05)
         assert received == []
 
-        callback(group_payload(text="accept me", sender="89ABCDEF"), fake_client)
+        packet = _sdk_broadcast("accept me")
+        callback(packet, fake_client)
         await asyncio.sleep(0.05)
-        assert received == [group_payload(text="accept me", sender="89ABCDEF")]
+        assert received == [dict(packet, is_group=True, channel_index=0)]
 
         await transport.disconnect()
 
@@ -397,7 +419,7 @@ def test_tcp_transport_subscribes_inbound_pubsub_packets_and_reports_probe_detai
         fake_pubsub = _FakePubSub()
         fake_client = _FakeTcpClient()
         transport = TcpMeshtasticTransport(
-            "192.168.132.135",
+            "192.0.2.10",
             port=4403,
             client_factory=lambda host, port: fake_client,
             pubsub_bus=fake_pubsub,
@@ -420,10 +442,11 @@ def test_tcp_transport_subscribes_inbound_pubsub_packets_and_reports_probe_detai
         assert topic == "meshtastic.receive"
         assert callable(callback)
 
-        callback(group_payload(text="bridge over tcp", sender="89ABCDEF"), fake_client)
+        packet = _sdk_broadcast("bridge over tcp")
+        callback(packet, fake_client)
         await asyncio.wait_for(delivered.wait(), timeout=1.0)
 
-        assert received == [group_payload(text="bridge over tcp", sender="89ABCDEF")]
+        assert received == [dict(packet, is_group=True, channel_index=0)]
 
         probe = await transport.probe()
         assert probe["ok"] is True
@@ -462,7 +485,7 @@ def test_tcp_send_text_always_preserves_destination_and_channel() -> None:
     async def _scenario() -> None:
         client = StrictTcpClient()
         transport = TcpMeshtasticTransport(
-            "192.168.132.135",
+            "192.0.2.10",
             client_factory=lambda host, port: client,
             keepalive_enabled=False,
         )
@@ -525,6 +548,8 @@ def test_adapter_tcp_runtime_uses_official_library_shape(monkeypatch: pytest.Mon
                 self.hostname = hostname
                 self.portNumber = portNumber
                 self.localNode = SimpleNamespace(nodeNum=1234)
+                self.isConnected = Event()
+                self.isConnected.set()
                 self.nodes = {"!43b64008": {"num": 1136017416}}
                 self.closed = False
                 self.send_calls: list[dict[str, object]] = []
@@ -559,14 +584,14 @@ def test_adapter_tcp_runtime_uses_official_library_shape(monkeypatch: pytest.Mon
         assert await meshtastic.connect() is True
         assert len(FakeOfficialTcpInterface.created) == 1
         client = FakeOfficialTcpInterface.created[0]
-        assert client.hostname == "192.168.132.135"
+        assert client.hostname == "192.0.2.10"
         assert client.portNumber == 4403
         assert len(fake_pubsub.subscriptions) == 1
 
         probe = await meshtastic.probe()
         assert probe["transport_connected"] is True
         assert probe["transport"] == "tcp"
-        assert probe["transport_address"] == "192.168.132.135:4403"
+        assert probe["transport_address"] == "192.0.2.10:4403"
         assert probe["transport_probe"]["mode"] == "tcp"
         assert probe["transport_probe"]["node_count"] == 1
 
@@ -599,7 +624,7 @@ def test_make_transport_builds_tcp_transport() -> None:
         tcp_port=valid_tcp_extra()["tcp_port"],
     )
     assert isinstance(transport, TcpMeshtasticTransport)
-    assert transport.address == "192.168.132.135:4403"
+    assert transport.address == "192.0.2.10:4403"
 
 
 def test_http_probe_5xx_is_unhealthy() -> None:
@@ -649,6 +674,7 @@ def test_http_send_uses_official_toradio_protobuf_put_contract() -> None:
         assert call["url"] == "http://mesh.local/mesh/api/v1/toradio"
         assert call["headers"] == {"Content-Type": "application/x-protobuf"}
         assert call["timeout"] == transport._send_timeout_seconds
+        assert call["allow_redirects"] is False
 
         to_radio = mesh_pb2.ToRadio()
         to_radio.ParseFromString(cast(bytes, call["data"]))
@@ -661,6 +687,104 @@ def test_http_send_uses_official_toradio_protobuf_put_contract() -> None:
         await transport.disconnect()
 
     asyncio.run(_scenario())
+
+
+class _ToRadioServer(ThreadingHTTPServer):
+    """Inert loopback node: healthy GET; every PUT body is read, then redirected."""
+
+    def __init__(self) -> None:
+        self.bodies: list[bytes] = []
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - http.server hook
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_PUT(self) -> None:  # noqa: N802 - http.server hook
+                server.bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(307)
+                self.send_header("Location", f"{_REDIRECT_HOP}/api/v1/toradio")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/"
+
+
+_REDIRECT_HOP = "http://redirect-hop.invalid"
+
+
+class _ConnectTimeoutHop(requests.adapters.HTTPAdapter):
+    """A hop whose TCP connect never completes; records every request routed to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[str] = []
+
+    def send(self, request: requests.PreparedRequest, **kwargs: object) -> requests.Response:
+        del kwargs
+        self.requests.append(f"{request.method} {request.url}")
+        raise requests.exceptions.ConnectTimeout("inert hop: connect timed out", request=request)
+
+
+@pytest.mark.parametrize("hop", ["first", "redirect"])
+def test_http_connect_timeout_is_unsent_only_before_any_submission(hop: str) -> None:
+    """A PUT already read by the node must never be reported as not attempted."""
+
+    server = _ToRadioServer()
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    timeout_hop = _ConnectTimeoutHop()
+
+    async def _scenario() -> SimpleNamespace:
+        session = requests.Session()
+        transport = HttpMeshtasticTransport(
+            server.url, session_factory=lambda: session, keepalive_enabled=False
+        )
+        meshtastic = adapter.MeshtasticAdapter(
+            cfg(_base_http_extra(server.url)), transport=transport
+        )
+        assert await meshtastic.connect() is True
+        session.mount(server.url if hop == "first" else _REDIRECT_HOP, timeout_hop)
+        try:
+            return SimpleNamespace(result=await meshtastic.send("node/!89abcdef", "hello"))
+        finally:
+            await meshtastic.disconnect()
+
+    try:
+        outcome = asyncio.run(_scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(5)
+
+    result = outcome.result
+    assert result.success is False
+    if hop == "first":
+        # Positive control: the connection never opened, so nothing was submitted.
+        assert server.bodies == [] and len(timeout_hop.requests) == 1
+        assert result.retryable is True and result.raw_response["outcome"] == "failed"
+        return
+    # The node read the whole packet. Its fate is unknown, and no hop follows.
+    assert len(server.bodies) == 1 and timeout_hop.requests == []
+    assert result.retryable is False
+    assert result.raw_response["outcome"] == "indeterminate"
+    assert result.raw_response["sent_chunks"] == 0
+
+
+def _base_http_extra(url: str) -> dict[str, object]:
+    return {
+        "transport": "http",
+        "http_base_url": url,
+        "dm_policy": "allowlist",
+        "dm_allowlist": ["!89ABCDEF"],
+        "group_policy": "disabled",
+    }
 
 
 def test_http_keepalive_5xx_triggers_reconnect() -> None:

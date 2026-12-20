@@ -1,12 +1,15 @@
-name: meshtastic-platform
+name: hermes-meshtastic
 label: Meshtastic
 kind: platform
 version: 0.1.0
-description: >
-  Hermes-native Meshtastic platform adapter scaffold.
-  Defines plugin metadata, config contract, target normalization,
-  and strict fail-closed runtime semantics for the pre-transport phase.
+description: Plain-text Meshtastic messaging for the Hermes gateway.
 author: hermes-meshtastic contributors
+manifest_version: 2
+api_version: 1
+python_dependencies:
+  - "meshtastic>=2.7,<3"
+  - "pypubsub>=4,<5"
+  - "requests>=2.31,<3"
 
 requires_env:
   - name: MESHTASTIC_TRANSPORT
@@ -20,7 +23,7 @@ optional_env:
     prompt: "Meshtastic serial path"
     password: false
   - name: MESHTASTIC_HTTP_BASE_URL
-    description: "HTTP base URL when transport=http (e.g. http://192.168.1.25:4403)"
+    description: "Base URL of the HTTP API (not the TCP/protobuf port)"
     prompt: "Meshtastic HTTP base URL"
     password: false
   - name: MESHTASTIC_TCP_HOST
@@ -44,7 +47,7 @@ optional_env:
     prompt: "Group policy"
     password: false
   - name: MESHTASTIC_DM_ALLOWLIST
-    description: "Comma-separated allowed DM node IDs (canonicalized to !<8hex>)"
+    description: "Comma-separated allowed DM node IDs; use canonical !<8hex> IDs for the gateway sender check"
     prompt: "Allowed DM node IDs"
     password: false
   - name: MESHTASTIC_ALLOWED_CHANNELS

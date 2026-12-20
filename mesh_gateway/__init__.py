@@ -1,0 +1,1 @@
+"""Meshtastic gateway adapter, distinct from the Meshtastic Python SDK."""

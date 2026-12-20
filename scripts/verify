@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Verify the committed candidate on a pinned stock Hermes release, without a radio.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+sha=$(git -C "$root" rev-parse --verify HEAD)
+porcelain=$(git -C "$root" status --porcelain=v1)
+if [[ -n $porcelain ]]; then
+    printf 'Commit changes before verifying; this command tests committed bytes only.\n' >&2
+    exit 1
+fi
+python_version=${1:-3.14}
+# Tested stock releases: latest stable is the default.
+hermes_version=${2:-1.0.8}
+case $hermes_version in
+    1.0.8) hermes_commit=a6a705983d77be85fa50121eb5f7768f4f6c321d ;;
+    1.0.7) hermes_commit=364f6582025d4c9c85690e1030924699f175b02d ;;
+    0.23.6) hermes_commit=a6d60eda2aa6d0bf59189a79647ca8e35600a141 ;;
+    *) hermes_commit= ;;
+esac
+if [[ $# -gt 2 || ! $python_version =~ ^3\.(11|12|13|14)$ || -z $hermes_commit ]]; then
+    printf 'Usage: bash scripts/verify [3.11|3.12|3.13|3.14] [1.0.8|1.0.7|0.23.6]\n' >&2
+    exit 2
+fi
+
+read -r nonce </proc/sys/kernel/random/uuid
+name="hermes-meshtastic-verify-$nonce"
+label="io.hermes-meshtastic.verify=$name"
+
+cleanup() {
+    local result=$? failed=0 ids id resource remaining query
+    local -a args
+    trap - EXIT
+    trap '' INT TERM
+    if ids=$(timeout 8 docker container ls --all --quiet --filter "label=$label"); then
+        for id in $ids; do
+            timeout 8 docker container rm --force "$id" || failed=1
+        done
+    else
+        failed=1
+    fi
+    # No user-defined network or volume is created. A failed query is not absence.
+    for resource in container volume network; do
+        args=()
+        if [[ $resource == container ]]; then args+=(--all); fi
+        query=0
+        remaining=$(timeout 8 docker "$resource" ls "${args[@]}" --quiet --filter "label=$label") || query=$?
+        printf 'Teardown: %s query=%s remaining=%s\n' "$resource" "$query" "${remaining:-none}"
+        if [[ $query != 0 || -n $remaining ]]; then failed=1; fi
+    done
+    printf 'Verification exit=%s teardown exit=%s\n' "$result" "$failed"
+    if [[ $result != 0 ]]; then exit "$result"; fi
+    exit "$failed"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+printf 'Candidate %s | Hermes v%s (%s) | Python %s | resource label %s\n' \
+    "$sha" "$hermes_version" "$hermes_commit" "$python_version" "$label"
+# The tool base holds no Hermes, so one image serves every pinned release.
+# VERIFY_IMAGE may name an existing compatible local tool image instead.
+if [[ -n ${VERIFY_IMAGE:-} ]]; then
+    image=$VERIFY_IMAGE
+else
+    recipe=$(git -C "$root" rev-parse --short=12 "$sha:tests/Dockerfile")
+    image="hermes-meshtastic-tools:py$python_version-$recipe"
+    if ! timeout 8 docker image inspect "$image" >/dev/null 2>&1; then
+        # No build context: the committed Dockerfile is the only input.
+        git -C "$root" show "$sha:tests/Dockerfile" | timeout --kill-after=5 900 docker build \
+            --progress=plain --build-arg "PYTHON_VERSION=$python_version" --tag "$image" - >&2
+    fi
+fi
+image_id=$(timeout 8 docker image inspect --format '{{.Id}}' "$image")
+printf 'Tool image %s (%s)\n' "$image" "$image_id"
+
+# Non-root, no host mounts, ordinary bridge networking. Hermes and its runtime
+# live only in this container's tmpfs mounts and disappear with it.
+owned=rw,exec,uid=65532,gid=65532,mode=0755
+git -C "$root" archive --format=tar "$sha" | timeout --kill-after=5 900 docker run --pull never --rm --interactive \
+    --name "$name" --label "$label" --user 65532:65532 --cap-drop ALL \
+    --security-opt no-new-privileges --tmpfs /scratch:rw,exec,mode=1777 \
+    --tmpfs "/opt/hermes:$owned" --tmpfs "/opt/runtime:$owned" \
+    --env HOME=/scratch --env TMPDIR=/scratch --env XDG_CACHE_HOME=/scratch/cache \
+    --env HERMES_HOME=/scratch/hermes --env PYTHONDONTWRITEBYTECODE=1 \
+    --env PATH=/opt/runtime/venv/bin:/usr/local/bin:/usr/bin:/bin \
+    --env PYTHONPATH=/opt/hermes:/opt/check-tools \
+    "$image_id" bash -euo pipefail -c '
+        umask 022
+        cat > /scratch/source.tar
+        actual=$(git get-tar-commit-id < /scratch/source.tar)
+        [[ $actual == "$1" ]]
+        mkdir /scratch/source
+        tar -xf /scratch/source.tar -C /scratch/source
+        chmod -R a-w /scratch/source
+        bash /source/scripts/verify-in-container "$actual" "$2" "$3" "$4"
+    ' verify "$sha" "$python_version" "$hermes_version" "$hermes_commit"

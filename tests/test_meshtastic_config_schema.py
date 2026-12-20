@@ -1,16 +1,11 @@
 from __future__ import annotations
 
-import abc
 import asyncio
-import importlib.util
-import sys
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from plugins.platforms.meshtastic import adapter
-from plugins.platforms.meshtastic.config_schema import (
+from mesh_gateway import adapter
+from mesh_gateway.config_schema import (
     ConfigValidationError,
     normalize_node_id,
     normalize_outbound_target,
@@ -23,7 +18,7 @@ from tests.meshtastic_harness import cfg, valid_serial_extra, valid_tcp_extra
 def _valid_http_extra(**overrides: object) -> dict[str, object]:
     extra: dict[str, object] = {
         "transport": "http",
-        "http_base_url": "http://192.168.1.10:4403",
+        "http_base_url": "http://192.0.2.11:4403",
         "dm_policy": "allowlist",
         "group_policy": "allowlist",
         "dm_allowlist": ["!89abcdef"],
@@ -73,7 +68,7 @@ def test_parse_http_config_ok() -> None:
     parsed = parse_extra(
         {
             "transport": "http",
-            "http_base_url": "http://192.168.1.10:4403",
+            "http_base_url": "http://192.0.2.11:4403",
             "dm_policy": "allowlist",
             "group_policy": "allowlist",
             "dm_allowlist": ["!89abcdef"],
@@ -81,20 +76,20 @@ def test_parse_http_config_ok() -> None:
         }
     )
     assert parsed.transport == "http"
-    assert parsed.http_base_url == "http://192.168.1.10:4403"
+    assert parsed.http_base_url == "http://192.0.2.11:4403"
 
 
 def test_parse_tcp_config_ok() -> None:
     parsed = parse_extra(valid_tcp_extra())
     assert parsed.transport == "tcp"
-    assert parsed.tcp_host == "192.168.132.135"
+    assert parsed.tcp_host == "192.0.2.10"
     assert parsed.tcp_port == 4403
 
 
 def test_parse_tcp_alias_normalizes_to_tcp() -> None:
     parsed = parse_extra(valid_tcp_extra(transport="meshtastic_tcp"))
     assert parsed.transport == "tcp"
-    assert parsed.tcp_host == "192.168.132.135"
+    assert parsed.tcp_host == "192.0.2.10"
     assert parsed.tcp_port == 4403
 
 
@@ -124,7 +119,7 @@ def test_parse_non_tcp_rejects_non_default_tcp_port_values(
 
 def test_parse_rejects_transport_mismatch_fields() -> None:
     extra = valid_serial_extra()
-    extra["http_base_url"] = "http://192.168.1.10:4403"
+    extra["http_base_url"] = "http://192.0.2.11:4403"
     with pytest.raises(ConfigValidationError):
         parse_extra(extra)
 
@@ -160,10 +155,26 @@ def test_validate_config_result_shape() -> None:
     assert bad.errors
 
 
-def test_adapter_validate_config_and_is_connected_fail_closed() -> None:
+def test_adapter_is_connected_reports_configuration_and_fails_closed() -> None:
+    # Hermes reads is_connected as "configured"; it must not depend on a live link.
     config = cfg(valid_serial_extra())
     assert adapter.validate_config(config) is True
-    assert adapter.is_connected(config) is False
+    assert adapter.is_connected(config) is True
+    for extra in ({}, {"transport": "serial"}, {"transport": "tcp"}):
+        assert adapter.is_connected(cfg(extra)) is False
+
+
+def test_requirements_report_missing_sdk(monkeypatch, caplog):
+    original = adapter.importlib.import_module
+
+    def import_module(name):
+        if name == "meshtastic.tcp_interface":
+            raise ModuleNotFoundError("offline missing SDK fixture", name=name)
+        return original(name)
+
+    monkeypatch.setattr(adapter.importlib, "import_module", import_module)
+    assert adapter.check_requirements() is False
+    assert "meshtastic.tcp_interface is unavailable; enable via Hermes PM" in caplog.text
 
 
 def test_adapter_get_chat_info_scaffold_shape() -> None:
@@ -178,87 +189,6 @@ def test_adapter_get_chat_info_scaffold_shape() -> None:
     assert channel_info["id"] == "channel/7"
     assert channel_info["name"] == "Meshtastic channel 7"
     assert channel_info["type"] == "channel"
-
-
-def test_adapter_instantiates_against_contract_faithful_base(monkeypatch: pytest.MonkeyPatch) -> None:
-    gateway_pkg = ModuleType("gateway")
-    gateway_pkg.__path__ = []  # type: ignore[attr-defined]
-    gateway_config = ModuleType("gateway.config")
-    gateway_base_pkg = ModuleType("gateway.platforms")
-    gateway_base_pkg.__path__ = []  # type: ignore[attr-defined]
-    gateway_base = ModuleType("gateway.platforms.base")
-
-    class Platform(str):
-        pass
-
-    class SendResult(SimpleNamespace):
-        def __init__(
-            self,
-            success: bool,
-            message_id: str | None = None,
-            error: str | None = None,
-            raw_response: object | None = None,
-            retryable: bool = False,
-        ):
-            super().__init__(
-                success=success,
-                message_id=message_id,
-                error=error,
-                raw_response=raw_response,
-                retryable=retryable,
-            )
-
-    class BasePlatformAdapter(abc.ABC):
-        def __init__(self, config: object, platform: object):
-            self.config = config
-            self.platform = platform
-            self._running = False
-            self._fatal_error_message: str | None = None
-
-        def _set_fatal_error(self, code: str, message: str, *, retryable: bool) -> None:
-            del code, retryable
-            self._fatal_error_message = message
-
-        def _mark_connected(self) -> None:
-            self._running = True
-
-        def _mark_disconnected(self) -> None:
-            self._running = False
-
-        @abc.abstractmethod
-        async def get_chat_info(self, chat_id: str) -> dict[str, object]:
-            raise NotImplementedError
-
-    class MessageType(str):
-        TEXT = "text"
-
-    class MessageEvent:
-        pass
-
-    setattr(gateway_config, "Platform", Platform)
-    setattr(gateway_base, "BasePlatformAdapter", BasePlatformAdapter)
-    setattr(gateway_base, "MessageEvent", MessageEvent)
-    setattr(gateway_base, "MessageType", MessageType)
-    setattr(gateway_base, "SendResult", SendResult)
-
-    monkeypatch.setitem(sys.modules, "gateway", gateway_pkg)
-    monkeypatch.setitem(sys.modules, "gateway.config", gateway_config)
-    monkeypatch.setitem(sys.modules, "gateway.platforms", gateway_base_pkg)
-    monkeypatch.setitem(sys.modules, "gateway.platforms.base", gateway_base)
-
-    adapter_path = Path(__file__).resolve().parents[1] / "plugins/platforms/meshtastic/adapter.py"
-    module_name = "plugins.platforms.meshtastic.adapter_contract_probe"
-    spec = importlib.util.spec_from_file_location(module_name, adapter_path)
-    assert spec is not None and spec.loader is not None
-    contract_adapter = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, module_name, contract_adapter)
-    spec.loader.exec_module(contract_adapter)
-
-    assert contract_adapter.BasePlatformAdapter is BasePlatformAdapter
-    instance = contract_adapter.MeshtasticAdapter(cfg(valid_serial_extra()))
-    info = asyncio.run(instance.get_chat_info("channel/0"))
-    assert isinstance(instance, contract_adapter.BasePlatformAdapter)
-    assert info["type"] == "channel"
 
 
 def test_env_enablement_serial(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -285,12 +215,12 @@ def test_env_enablement_http_with_home_channel(monkeypatch: pytest.MonkeyPatch) 
 
 def test_env_enablement_tcp_with_explicit_port(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MESHTASTIC_TRANSPORT", "tcp")
-    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.168.132.135")
+    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.0.2.10")
     monkeypatch.setenv("MESHTASTIC_TCP_PORT", "4403")
     seed = adapter._env_enablement()
     assert seed is not None
     assert seed["transport"] == "tcp"
-    assert seed["tcp_host"] == "192.168.132.135"
+    assert seed["tcp_host"] == "192.0.2.10"
     assert seed["tcp_port"] == "4403"
 
 
@@ -298,12 +228,12 @@ def test_env_enablement_tcp_defaults_port_when_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("MESHTASTIC_TRANSPORT", "tcp")
-    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.168.132.135")
+    monkeypatch.setenv("MESHTASTIC_TCP_HOST", "192.0.2.10")
     monkeypatch.delenv("MESHTASTIC_TCP_PORT", raising=False)
 
     seed = adapter._env_enablement()
 
     assert seed is not None
     assert seed["transport"] == "tcp"
-    assert seed["tcp_host"] == "192.168.132.135"
+    assert seed["tcp_host"] == "192.0.2.10"
     assert seed["tcp_port"] == "4403"

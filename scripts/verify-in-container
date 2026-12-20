@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'Testing committed archive %s\n' "${1:?candidate commit required}"
+expected_python=${2:?expected Python version required}
+expected_hermes=${3:?requested Hermes release required}
+expected_commit=${4:?requested Hermes commit required}
+# Dependencies come from the normal package indexes, as for a real install.
+unset UV_OFFLINE PIP_NO_INDEX
+python --version
+actual_python=$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+[[ $actual_python == "$expected_python" ]]
+
+# Stage the unmodified stock release the way its own installer lays it out.
+git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$expected_hermes" \
+    https://github.com/NousResearch/hermes-agent.git /opt/hermes
+actual_commit=$(git -C /opt/hermes rev-parse HEAD)
+if [[ $actual_commit != "$expected_commit" ]]; then
+    printf 'Tag v%s is %s, expected %s\n' "$expected_hermes" "$actual_commit" "$expected_commit" >&2
+    exit 1
+fi
+cd /opt/hermes
+/usr/local/bin/python -m pm.build_env --source /opt/hermes \
+    --export-requirements /scratch/requirements.txt --cache /opt/hermes/uv-cache
+/usr/local/bin/python -m pm.build_env --source /opt/hermes --requirements /scratch/requirements.txt \
+    --lock /opt/hermes/uv.lock --out /opt/runtime/venv --cache /opt/hermes/uv-cache
+ln -s /opt/runtime/venv /opt/hermes/.venv
+hash -r  # forget the base interpreter looked up before the runtime existed
+runtime_python=$(command -v python)
+if [[ $runtime_python != /opt/runtime/venv/bin/python ]]; then
+    printf 'python resolves to %s, not the staged runtime\n' "$runtime_python" >&2
+    exit 1
+fi
+# Staging must leave the tagged sources byte-for-byte stock.
+stock_changes=$(git -C /opt/hermes status --porcelain=v1 --untracked-files=no)
+if [[ -n $stock_changes ]]; then
+    printf 'Staging modified stock Hermes:\n%s\n' "$stock_changes" >&2
+    exit 1
+fi
+
+cd /source
+# The native CLI must report the requested release too (metadata can lag a tag).
+version_output=$(python -m hermes_cli.main --version)
+printf '%s\n' "$version_output"
+if ! grep -Eq "(^|[^0-9.])v?${expected_hermes//./\\.}([^0-9.]|$)" <<<"$version_output"; then
+    printf 'Native CLI does not report requested Hermes v%s\n' "$expected_hermes" >&2
+    exit 1
+fi
+for script in scripts/verify scripts/verify-in-container; do bash -n "$script"; done
+/opt/check-tools/bin/ruff check --no-cache --select E4,E7,E9,F,B012 \
+    __init__.py mesh_gateway scripts tests
+# New verifier and gateway-policy functions must pass the provisional threshold.
+# Existing product/test complexity is reported separately; not a refactor mandate.
+/opt/check-tools/bin/ruff check --no-cache --select C901 \
+    --config 'lint.mccabe.max-complexity = 10' scripts tests/test_meshtastic_gateway_policy.py
+/opt/check-tools/bin/ruff check --no-cache --exit-zero --select C901 \
+    --config 'lint.mccabe.max-complexity = 10' __init__.py mesh_gateway tests
+python -P /source/scripts/verify-install.py

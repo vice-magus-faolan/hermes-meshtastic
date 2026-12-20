@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
-from plugins.platforms.meshtastic.transport import SendReceipt, TransportStatus
+from gateway.config import PlatformConfig
+
+from mesh_gateway.transport import SendReceipt, TransportStatus
 
 
 def _base_extra(**overrides: Any) -> dict[str, Any]:
@@ -31,15 +32,15 @@ def valid_serial_extra(**overrides: Any) -> dict[str, Any]:
 def valid_tcp_extra(**overrides: Any) -> dict[str, Any]:
     """Return a valid baseline TCP config, with optional field overrides."""
 
-    extra = _base_extra(transport="tcp", tcp_host="192.168.132.135", tcp_port=4403)
+    extra = _base_extra(transport="tcp", tcp_host="192.0.2.10", tcp_port=4403)
     extra.update(overrides)
     return extra
 
 
-def cfg(extra: dict[str, Any]) -> SimpleNamespace:
-    """Build a Hermes-like config object with an ``extra`` mapping."""
+def cfg(extra: dict[str, Any]) -> PlatformConfig:
+    """Build the native config without opening a transport."""
 
-    return SimpleNamespace(extra=extra)
+    return PlatformConfig(enabled=True, extra=extra)
 
 
 def dm_payload(

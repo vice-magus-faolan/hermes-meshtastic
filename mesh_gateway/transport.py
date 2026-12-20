@@ -34,6 +34,7 @@ _MAX_RECONNECT_ATTEMPTS = 3
 _RECONNECT_BASE_DELAY_SECONDS = 1.0
 _RECONNECT_MAX_DELAY_SECONDS = 8.0
 _KEEPALIVE_FAILURES_BEFORE_RECONNECT = 2
+_BROADCAST_NODE_NUM = 0xFFFFFFFF
 
 
 @dataclass(frozen=True)
@@ -62,8 +63,12 @@ class SendReceipt:
     raw_response: dict[str, Any]
 
 
-class SendOutcomeIndeterminate(TimeoutError):
-    """Raised when a send deadline expires before delivery can be confirmed."""
+class SendNotAttempted(RuntimeError):
+    """A transient failure known to occur before submission of this chunk."""
+
+
+class SendOutcomeIndeterminate(RuntimeError):
+    """A submission started but its outcome could not be confirmed."""
 
 
 class MeshtasticTransport(abc.ABC):
@@ -108,7 +113,15 @@ class MeshtasticTransport(abc.ABC):
 
     @property
     def connected(self) -> bool:
-        return self._connected
+        return (
+            self._connected
+            and not self._shutdown_event.is_set()
+            and self._client_link_ready(self._client)
+        )
+
+    def _client_link_ready(self, client: Any) -> bool:
+        """Optional live SDK state beyond the lifetime of the owned client."""
+        return client is not None
 
     def set_inbound_handler(self, handler: InboundHandler | None) -> None:
         """Register the adapter callback used for transport-originated inbound packets."""
@@ -132,11 +145,16 @@ class MeshtasticTransport(abc.ABC):
 
     async def connect(self) -> bool:
         """Establish transport connectivity with timeout and diagnostics."""
+        return await self._connect(recovering=False)
 
+    async def _connect(self, *, recovering: bool) -> bool:
         async with self._connect_lock:
-            self._shutdown_event.clear()
+            if recovering and self._shutdown_event.is_set():
+                return False
+            if not recovering:
+                self._shutdown_event.clear()
             if self._connected:
-                return True
+                return self.connected
 
             self._event_loop = asyncio.get_running_loop()
             client: Any = None
@@ -187,9 +205,13 @@ class MeshtasticTransport(abc.ABC):
 
     async def disconnect(self) -> None:
         """Close transport and stop background keepalive safely."""
+        self._shutdown_event.set()
+        await self._disconnect()
 
+    async def _disconnect(self) -> None:
         async with self._connect_lock:
-            self._shutdown_event.set()
+            client, self._client = self._client, None
+            self._connected = False
             keepalive = self._keepalive_task
             current_task = asyncio.current_task()
             if keepalive is not current_task:
@@ -204,10 +226,10 @@ class MeshtasticTransport(abc.ABC):
                         except asyncio.CancelledError:
                             pass
 
-            if self._client is not None:
+            if client is not None:
                 try:
                     await asyncio.wait_for(
-                        asyncio.to_thread(self._close_client, self._client),
+                        asyncio.to_thread(self._close_client, client),
                         timeout=self._open_timeout_seconds,
                     )
                 except Exception as exc:
@@ -219,8 +241,6 @@ class MeshtasticTransport(abc.ABC):
                         exc,
                     )
 
-            self._client = None
-            self._connected = False
             self._last_disconnect_at = _utcnow()
             self._event_loop = None
 
@@ -229,22 +249,25 @@ class MeshtasticTransport(abc.ABC):
 
         requested_generation = self._connection_generation
         async with self._reconnect_lock:
-            if (
-                self._connected
-                and self._connection_generation != requested_generation
-            ):
+            if self._shutdown_event.is_set():
+                return False
+            if self.connected and self._connection_generation != requested_generation:
                 return True
-            await self.disconnect()
+            await self._disconnect()
             self._reconnect_attempts = 0
 
             delay = _RECONNECT_BASE_DELAY_SECONDS
             for attempt in range(1, _MAX_RECONNECT_ATTEMPTS + 1):
                 self._reconnect_attempts = attempt
-                if await self.connect():
+                if await self._connect(recovering=True):
                     return True
 
                 if attempt < _MAX_RECONNECT_ATTEMPTS:
-                    await asyncio.sleep(delay)
+                    try:
+                        await asyncio.wait_for(self._shutdown_event.wait(), timeout=delay)
+                        return False
+                    except TimeoutError:
+                        pass
                     delay = min(delay * 2.0, _RECONNECT_MAX_DELAY_SECONDS)
 
             return False
@@ -252,14 +275,14 @@ class MeshtasticTransport(abc.ABC):
     async def ensure_connected(self) -> bool:
         """Ensure transport is connected, attempting reconnect if needed."""
 
-        if self._connected:
+        if self.connected:
             return True
         return await self.reconnect()
 
     async def probe(self) -> dict[str, Any]:
         """Run transport-specific liveness probe with timeout and diagnostics."""
 
-        if not self._connected or self._client is None:
+        if not self.connected:
             probe_now = _utcnow()
             result = {"ok": False, "error": "not_connected"}
             self._last_probe_at = probe_now
@@ -307,12 +330,12 @@ class MeshtasticTransport(abc.ABC):
             raise ValueError("text payload is empty")
 
         if not await self.ensure_connected() or self._client is None:
-            raise RuntimeError("transport is not connected")
+            raise SendNotAttempted("transport is not connected")
 
         try:
             raw = await asyncio.wait_for(
                 asyncio.to_thread(
-                    self._send_text_client,
+                    self._submit_text,
                     self._client,
                     text,
                     destination_id,
@@ -320,18 +343,30 @@ class MeshtasticTransport(abc.ABC):
                 ),
                 timeout=self._send_timeout_seconds,
             )
-        except asyncio.TimeoutError as exc:
+        # An HTTP connect timeout means the only request (redirects are never
+        # followed) did not open a connection, so nothing was submitted.
+        except (SendNotAttempted, requests.exceptions.ConnectTimeout) as exc:
+            self._last_error = f"send not attempted: {exc}"
+            raise SendNotAttempted(self._last_error) from exc
+        except TimeoutError as exc:
             self._last_error = (
                 "send outcome indeterminate: delivery was not confirmed before "
                 f"the {self._send_timeout_seconds:.1f}s deadline"
             )
             raise SendOutcomeIndeterminate(self._last_error) from exc
         except Exception as exc:
-            self._last_error = f"send failed: {exc}"
-            raise
+            self._last_error = f"send outcome indeterminate: {exc}"
+            raise SendOutcomeIndeterminate(self._last_error) from exc
 
         payload = _as_payload(raw)
         return SendReceipt(message_id=_extract_message_id(raw), raw_response=payload)
+
+    def _submit_text(
+        self, client: Any, text: str, destination_id: str | None, channel_index: int | None
+    ) -> Any:
+        if client is not self._client or not self.connected:
+            raise SendNotAttempted("link closed before submission")
+        return self._send_text_client(client, text, destination_id, channel_index)
 
     def status(self) -> TransportStatus:
         """Return serializable status for adapter probes and diagnostics."""
@@ -339,7 +374,7 @@ class MeshtasticTransport(abc.ABC):
         return TransportStatus(
             transport=self.transport_name,
             address=self.address,
-            connected=self._connected,
+            connected=self.connected,
             reconnect_attempts=self._reconnect_attempts,
             keepalive_failures=self._keepalive_failures,
             last_connect_at=_ts(self._last_connect_at),
@@ -388,10 +423,11 @@ class MeshtasticTransport(abc.ABC):
                 try:
                     loop = asyncio.get_running_loop()
                 except RuntimeError:
-                    return
+                    loop = None
                 if (
                     self._connected
                     and not self._shutdown_event.is_set()
+                    and loop is not None
                     and not loop.is_closed()
                 ):
                     self._start_keepalive_task()
@@ -493,13 +529,17 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
         pubsub_bus = self._pubsub_bus or _default_pubsub_bus()
 
         def _callback(packet: Any, interface: Any = None) -> None:
-            if interface is not None and interface is not client:
+            if interface is not client:
                 logger.debug(
                     "Meshtastic %s inbound packet ignored because it came from a different interface",
                     self.transport_name,
                 )
                 return
-            self._schedule_inbound_dispatch(packet)
+            payload = _sdk_inbound_payload(packet, client)
+            if payload is None:
+                logger.debug("Meshtastic %s inbound destination ignored", self.transport_name)
+                return
+            self._schedule_inbound_dispatch(payload, _callback)
 
         subscribe = getattr(pubsub_bus, "subscribe", None)
         if not callable(subscribe):
@@ -520,7 +560,9 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
             unsubscribe(self._pubsub_callback, self._INBOUND_TOPIC)
         self._pubsub_callback = None
 
-    def _schedule_inbound_dispatch(self, packet: Any) -> None:
+    def _schedule_inbound_dispatch(
+        self, payload: dict[str, Any], subscription: Callable[..., None]
+    ) -> None:
         loop = self._event_loop
         if loop is None:
             logger.debug(
@@ -529,8 +571,13 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
             )
             return
 
-        payload = _as_payload(packet)
-        future = asyncio.run_coroutine_threadsafe(self.emit_inbound(payload), loop)
+        async def dispatch() -> None:
+            # Recheck after crossing threads: the replaced subscription may
+            # already have queued a callback.
+            if subscription is self._pubsub_callback and self.connected:
+                await self.emit_inbound(payload)
+
+        future = asyncio.run_coroutine_threadsafe(dispatch(), loop)
 
         def _log_result(done_future):
             try:
@@ -539,6 +586,31 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
                 logger.exception("Meshtastic %s inbound dispatch failed", self.transport_name)
 
         future.add_done_callback(_log_result)
+
+
+def _sdk_inbound_payload(packet: Any, client: Any) -> dict[str, Any] | None:
+    """Classify wire destinations before handing the packet to adapter policy."""
+    if not isinstance(packet, dict):
+        return None
+
+    # The numeric protobuf destination is authoritative; toId is an SDK lookup.
+    destination = packet.get("to")
+    if type(destination) is not int or not 0 < destination <= _BROADCAST_NODE_NUM:
+        return None
+
+    is_group = destination == _BROADCAST_NODE_NUM
+    if is_group:
+        # Protobuf omits the default (primary) channel on decoded packets.
+        channel = packet.get("channel", 0)
+        if type(channel) is not int or channel < 0:
+            return None
+    else:
+        local_node_num = getattr(getattr(client, "localNode", None), "nodeNum", None)
+        if type(local_node_num) is not int or destination != local_node_num:
+            return None
+        channel = None
+
+    return dict(packet, is_group=is_group, channel_index=channel)
 
 
 class SerialMeshtasticTransport(_PubSubMeshtasticTransport):
@@ -599,6 +671,9 @@ class TcpMeshtasticTransport(_PubSubMeshtasticTransport):
 
     def _open_client(self) -> Any:
         return self._client_factory(self._host, self._port)
+
+    def _client_link_ready(self, client: Any) -> bool:
+        return client is not None and client.isConnected.is_set()
 
     def _probe_client(self, client: Any) -> dict[str, Any]:
         local_node = getattr(client, "localNode", None)
@@ -687,12 +762,20 @@ class HttpMeshtasticTransport(MeshtasticTransport):
         to_radio = mesh_pb2.ToRadio(packet=packet)
         body = to_radio.SerializeToString()
         url = urljoin(self._base_url, "api/v1/toradio")
+        # Never follow a redirect: the node has read the packet by the time it
+        # answers, so a later hop could repeat it, and a connect timeout there
+        # would be mistaken for a packet that was never submitted.
         response = client.put(
             url,
             data=body,
             headers={"Content-Type": "application/x-protobuf"},
             timeout=self._send_timeout_seconds,
+            allow_redirects=False,
         )
+        if 300 <= response.status_code < 400:
+            raise RuntimeError(
+                f"http send at {url} was redirected (HTTP {response.status_code}); not followed"
+            )
         if response.status_code >= 400:
             response_body = (response.text or "").strip()
             raise RuntimeError(
@@ -771,7 +854,7 @@ def _destination_id_to_uint32(destination_id: str | None) -> int:
     """Encode a canonical Meshtastic destination ID for a MeshPacket."""
 
     if destination_id is None or destination_id == "^all":
-        return 0xFFFFFFFF
+        return _BROADCAST_NODE_NUM
 
     value = str(destination_id).strip().lower()
     if value.startswith("!"):

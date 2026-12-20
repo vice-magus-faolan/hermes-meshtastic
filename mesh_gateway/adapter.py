@@ -10,13 +10,17 @@ This adapter implements V0 transport lifecycle and message handling:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import logging
 import os
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import Enum
 from typing import Any, Mapping, Optional
+
+from gateway.config import Platform
+from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 
 from .config_schema import (
     ConfigValidationError,
@@ -25,7 +29,7 @@ from .config_schema import (
     parse_config,
     validate_config as validate_meshtastic_config,
 )
-from .transport import MeshtasticTransport, SendOutcomeIndeterminate, make_transport
+from .transport import MeshtasticTransport, SendNotAttempted, SendOutcomeIndeterminate, make_transport
 
 logger = logging.getLogger(__name__)
 
@@ -56,138 +60,83 @@ class _IgnoredInboundPayload(ValueError):
     """Raised for valid Meshtastic packets that should not enter Hermes chat routing."""
 
 
-class _PlatformValue(str):
-    """String wrapper that mimics Enum-style ``.value`` access."""
-
-    @property
-    def value(self) -> str:
-        return str(self)
+_REPLAY_REFUSED = "meshtastic did not resend a recovered reply: it may already be on air"
+# Gateway delivery-ledger prefixes for a redelivery that "may be a duplicate".
+_RECOVERY_MARKER_NAMES = ("RECOVERED_MARKER", "RECONNECTED_MARKER", "FLOOD_MARKER")
 
 
-# Hermes runtime types are optional for local/unit testing in this standalone repo.
-try:  # pragma: no cover - exercised in Hermes runtime, not local scaffold tests.
-    _gateway_config = importlib.import_module("gateway.config")
-    _gateway_base = importlib.import_module("gateway.platforms.base")
-    Platform = _gateway_config.Platform
-    BasePlatformAdapter = _gateway_base.BasePlatformAdapter
-    MessageEvent = _gateway_base.MessageEvent
-    MessageType = _gateway_base.MessageType
-    SendResult = _gateway_base.SendResult
-except Exception:  # pragma: no cover
+def _strip_recovery_marker(content: Any) -> str | None:
+    """Return the original reply when ``content`` is a marked ledger redelivery."""
 
-    class MessageType(str, Enum):  # type: ignore[no-redef]
-        TEXT = "text"
-
-    @dataclass
-    class MessageEvent:  # type: ignore[no-redef]
-        text: str
-        message_type: MessageType = MessageType.TEXT
-        source: Any = None
-        raw_message: Any = None
-        message_id: Optional[str] = None
-        platform_update_id: Optional[int] = None
-        media_urls: list[str] = field(default_factory=list)
-        media_types: list[str] = field(default_factory=list)
-        reply_to_message_id: Optional[str] = None
-        reply_to_text: Optional[str] = None
-        auto_skill: Optional[str | list[str]] = None
-        channel_prompt: Optional[str] = None
-        channel_context: Optional[str] = None
-        internal: bool = False
-        timestamp: datetime = field(default_factory=datetime.now)
-
-    @dataclass
-    class _FallbackSessionSource:
-        platform: Any
-        chat_id: str
-        chat_name: Optional[str] = None
-        chat_type: str = "dm"
-        user_id: Optional[str] = None
-        user_name: Optional[str] = None
-        thread_id: Optional[str] = None
-        chat_topic: Optional[str] = None
-        message_id: Optional[str] = None
-
-    @dataclass
-    class SendResult:  # type: ignore[no-redef]
-        success: bool
-        message_id: Optional[str] = None
-        error: Optional[str] = None
-        raw_response: Any = None
-        retryable: bool = False
-
-    class Platform(str):
-        """Fallback shim used only for local tests."""
-
-    class BasePlatformAdapter:  # type: ignore[no-redef]
-        """Fallback shim used only for local tests."""
-
-        def __init__(self, config: Any, platform: Any):
-            self.config = config
-            self.platform = platform
-            self._fatal_error_code: str | None = None
-            self._fatal_error_message: str | None = None
-            self._fatal_error_retryable: bool = True
-            self._running = False
-
-        def _set_fatal_error(
-            self,
-            code: str,
-            message: str,
-            *,
-            retryable: bool,
-        ) -> None:
-            self._fatal_error_code = code
-            self._fatal_error_message = message
-            self._fatal_error_retryable = retryable
-
-        def _mark_connected(self) -> None:
-            self._running = True
-
-        def _mark_disconnected(self) -> None:
-            self._running = False
-
-        def build_source(
-            self,
-            chat_id: str,
-            chat_name: Optional[str] = None,
-            chat_type: str = "dm",
-            user_id: Optional[str] = None,
-            user_name: Optional[str] = None,
-            thread_id: Optional[str] = None,
-            chat_topic: Optional[str] = None,
-            message_id: Optional[str] = None,
-            **_: Any,
-        ) -> _FallbackSessionSource:
-            return _FallbackSessionSource(
-                platform=self.platform,
-                chat_id=str(chat_id),
-                chat_name=chat_name,
-                chat_type=chat_type,
-                user_id=str(user_id) if user_id else None,
-                user_name=user_name,
-                thread_id=str(thread_id) if thread_id else None,
-                chat_topic=chat_topic,
-                message_id=str(message_id) if message_id else None,
-            )
-
-        async def handle_message(self, event: MessageEvent) -> None:
-            del event
+    if not isinstance(content, str):
+        return None
+    try:
+        ledger = importlib.import_module("gateway.delivery_ledger")
+    except ImportError:
+        return None
+    for name in _RECOVERY_MARKER_NAMES:
+        marker = getattr(ledger, name, None)
+        if isinstance(marker, str) and marker and content.startswith(marker):
+            return content[len(marker):]
+    return None
 
 
-class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
+class _KnownUnsentReplies:
+    """Ledgered finals this process proved never reached the radio.
+
+    One count per final, keyed by destination and text, so identical replies
+    are neither merged nor spent by an unrelated send. Shared by every adapter
+    instance in the process, because the gateway can redeliver on a
+    replacement adapter. Bounded; a restart forgets everything, which only
+    makes recovery refuse more.
+    """
+
+    def __init__(self, limit: int = 64) -> None:
+        self._limit = limit
+        self._counts: OrderedDict[tuple[str, str], int] = OrderedDict()
+
+    @staticmethod
+    def _key(destination: str, text: str) -> tuple[str, str]:
+        return destination, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def add(self, destination: str, text: str) -> None:
+        key = self._key(destination, text)
+        self._counts[key] = self._counts.get(key, 0) + 1
+        self._counts.move_to_end(key)
+        while len(self._counts) > self._limit:
+            self._counts.popitem(last=False)
+
+    def take(self, destination: str, text: str) -> bool:
+        """Spend one proof for this destination and text, if any is left."""
+        key = self._key(destination, text)
+        count = self._counts.pop(key, 0)
+        if count > 1:
+            self._counts[key] = count - 1
+        return count > 0
+
+
+_KNOWN_UNSENT = _KnownUnsentReplies()
+_LEDGERED_FINALS_LIMIT = 64
+
+
+def _remember_unsent(chat_id: str, text: str) -> None:
+    """Record one ledgered final, in the form a redelivery of it will take."""
+
+    try:
+        _KNOWN_UNSENT.add(normalize_outbound_target(chat_id).canonical, _coerce_plain_text(text))
+    except (ConfigValidationError, ValueError):
+        pass  # Never sendable, so a redelivery is refused like any unproven one.
+
+
+class MeshtasticAdapter(BasePlatformAdapter):
     """Hermes Meshtastic adapter with transport lifecycle management."""
 
     def __init__(self, config: Any, **kwargs: Any):
-        try:
-            platform = Platform("meshtastic")
-        except Exception:  # pragma: no cover - legacy enums without dynamic values
-            platform = _PlatformValue("meshtastic")
-        if not hasattr(platform, "value"):
-            platform = _PlatformValue(str(platform))
-        super().__init__(config=config, platform=platform)
+        super().__init__(config=config, platform=Platform("meshtastic"))
 
         self._cfg = parse_config(config)
+        # Ledger obligation id -> (chat_id, text) between record and finalize.
+        self._ledgered_finals: dict[str, tuple[str, str]] = {}
         self._last_inbound_activity: datetime | None = None
         self._last_outbound_activity: datetime | None = None
         self._transport: MeshtasticTransport = kwargs.get("transport") or make_transport(
@@ -247,7 +196,8 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
 
         thread_id: str | None = None
         if route.is_group:
-            assert route.channel_index is not None
+            if route.channel_index is None:
+                raise ValueError("group inbound route requires channel_index")
             chat_id = f"channel/{route.channel_index}"
             chat_name = route.channel_name or f"Meshtastic channel {route.channel_index}"
             chat_type = "group"
@@ -345,7 +295,8 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
     ) -> bool:
         """Apply group policy, channel allowlist, sender allowlist, and mention gate."""
 
-        assert route.channel_index is not None
+        if route.channel_index is None:
+            return False
 
         if _is_control_command(route.text):
             logger.info(
@@ -407,10 +358,18 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
         thread_id: Optional[str] = None,
         **kwargs: Any,
     ) -> SendResult:
-        """Send plain-text replies over Meshtastic with chunking and pacing."""
+        """Send plain-text replies over Meshtastic with chunking and pacing.
+
+        Hermes' delivery ledger redelivers a failed final through this method
+        with a may-be-duplicate marker; fresh finals use ``_send_with_retry``.
+        """
 
         del reply_to, thread_id
+        return await self._deliver(chat_id, content, kwargs, may_be_redelivery=True)
 
+    async def _deliver(
+        self, chat_id: str, content: Any, kwargs: dict[str, Any], *, may_be_redelivery: bool
+    ) -> SendResult:
         try:
             target = normalize_outbound_target(chat_id)
         except ConfigValidationError as exc:
@@ -423,11 +382,63 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
                 retryable=False,
             )
 
+        recovered = _strip_recovery_marker(content) if may_be_redelivery else None
         try:
-            text = _coerce_plain_text(content)
+            text = _coerce_plain_text(content if recovered is None else recovered)
             chunks = _chunk_text(text, self._cfg.text_chunk_bytes)
         except ValueError as exc:
             return SendResult(success=False, error=str(exc), retryable=False)
+        if recovered is None:
+            return await self._send_chunks(target, chunks)
+
+        # Possibly a ledger redelivery. Resend only a final this process proved
+        # never reached the radio, once and without the marker, so a recovered
+        # reply cannot repeat airtime. Stock passes no provenance (see README).
+        if not _KNOWN_UNSENT.take(target.canonical, text):
+            logger.warning(
+                "Meshtastic recovery not resent to %s: the reply may already be on air",
+                target.canonical,
+            )
+            return SendResult(
+                success=False,
+                error=_REPLAY_REFUSED,
+                retryable=False,
+                raw_response={"outcome": "replay_refused", "sent_chunks": 0},
+            )
+        result = await self._send_chunks(target, chunks)
+        if result.retryable:  # Still provably unsent: the final keeps its proof.
+            _KNOWN_UNSENT.add(target.canonical, text)
+        return result
+
+    async def _record_delivery_obligation(
+        self, event: MessageEvent, session_key: str, text_content: str, *args: Any, **kwargs: Any
+    ) -> Optional[str]:
+        """Stock per-adapter ledger seam: remember which final each obligation is."""
+        obligation_id = await super()._record_delivery_obligation(
+            event, session_key, text_content, *args, **kwargs
+        )
+        if obligation_id is not None:
+            self._ledgered_finals[obligation_id] = (event.source.chat_id, text_content)
+            while len(self._ledgered_finals) > _LEDGERED_FINALS_LIMIT:
+                self._ledgered_finals.pop(next(iter(self._ledgered_finals)))
+        return obligation_id
+
+    async def _finalize_delivery_obligation(
+        self, obligation_id: str, result: Any, event: MessageEvent, delivery_adapter: Any
+    ) -> None:
+        """Stock per-adapter ledger seam: keep proof that a ledgered final never left."""
+        final = self._ledgered_finals.pop(obligation_id, None)
+        proven_unsent = (
+            isinstance(delivery_adapter, MeshtasticAdapter)
+            and not getattr(result, "success", False)
+            and getattr(result, "retryable", False) is True
+        )
+        if final is not None and proven_unsent:
+            _remember_unsent(*final)
+        await super()._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
+
+    async def _send_chunks(self, target: Any, chunks: list[str]) -> SendResult:
+        """Submit chunks in order; stop at the first failure and say what is known."""
 
         receipts: list[dict[str, Any]] = []
 
@@ -440,10 +451,9 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
                 )
             except Exception as exc:
                 sent_chunks = len(receipts)
-                # A thread-backed transport may finish radio delivery after the
-                # awaitable times out, so retries could duplicate the first chunk.
                 indeterminate = isinstance(exc, SendOutcomeIndeterminate)
-                retryable = sent_chunks == 0 and not isinstance(exc, TimeoutError)
+                # No receipt is not evidence that the radio got nothing.
+                retryable = sent_chunks == 0 and isinstance(exc, SendNotAttempted)
                 error = (
                     f"meshtastic outbound send failed on chunk {idx + 1}/{len(chunks)}: {exc}"
                 )
@@ -485,6 +495,31 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
             },
             retryable=False,
         )
+
+    async def _send_with_retry(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        max_retries: int = 2,
+        base_delay: float = 2.0,
+    ) -> SendResult:
+        """Hermes final-reply hook: retry only a proven pre-send failure.
+
+        The base helper can send a plain-text fallback even after a nonretryable
+        failure. Meshtastic already sends plain text, and fallback would replay
+        chunks that the radio may have accepted. Every stock final comes here
+        and ledger redelivery never does, so text is sent exactly as given,
+        even when it starts with a recovery marker.
+        """
+        del reply_to, metadata
+        for attempt in range(max_retries + 1):
+            result = await self._deliver(chat_id, content, {}, may_be_redelivery=False)
+            if result.success or not result.retryable or attempt == max_retries:
+                return result
+            await asyncio.sleep(base_delay * 2**attempt)
+        raise ValueError("max_retries must be nonnegative")
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Return minimal chat metadata for scaffold-resolved Meshtastic targets."""
@@ -531,8 +566,15 @@ class MeshtasticAdapter(BasePlatformAdapter):  # type: ignore[misc]
 
 
 def check_requirements() -> bool:
-    """Transport dependencies are loaded lazily at connect-time."""
-
+    """Fail clearly if the Hermes PM runtime has not admitted the dependencies."""
+    for module in ("meshtastic.tcp_interface", "meshtastic.serial_interface", "pubsub", "requests"):
+        try:
+            importlib.import_module(module)
+        except ImportError as exc:
+            logger.error(
+                "Meshtastic dependency %s is unavailable; enable via Hermes PM: %s", module, exc
+            )
+            return False
     return True
 
 
@@ -546,18 +588,19 @@ def validate_config(config: Any) -> bool:
 
 
 def is_connected(config: Any) -> bool:
-    """Conservative status hook for static platform inspection.
+    """PlatformEntry hook: has the operator configured a usable transport?
 
-    ``is_connected`` is called without adapter runtime state in many contexts.
-    We validate config for operator feedback but return ``False`` unless the
-    live adapter instance reports transport state via ``probe()``.
+    Hermes reads this as "configured", not as live link state: it gates env-only
+    enablement and ``get_connected_platforms``, so False here keeps the gateway
+    from ever starting the adapter. Live link health is reported by ``probe()``.
     """
 
     try:
         parse_config(config)
     except ConfigValidationError as exc:
-        logger.debug("Meshtastic is_connected config parse failed: %s", exc)
-    return False
+        logger.debug("Meshtastic is not configured: %s", exc)
+        return False
+    return True
 
 
 def _env_enablement() -> dict | None:
@@ -648,10 +691,14 @@ def register(ctx) -> None:
         cron_deliver_env_var="MESHTASTIC_HOME_CHANNEL",
         allowed_users_env="MESHTASTIC_DM_ALLOWLIST",
         allow_all_env="MESHTASTIC_ALLOW_ALL_USERS",
+        # A configured DM allowlist means unknown senders are dropped silently.
+        # Without this, env-only setups answer strangers with a pairing code
+        # over the radio.
+        allowlist_suppresses_pairing=True,
         max_message_length=200,
         emoji="📡",
         pii_safe=False,
-        allow_update_command=True,
+        allow_update_command=False,
         platform_hint=_MESHTASTIC_PLATFORM_HINT,
     )
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from plugins.platforms.meshtastic import adapter
+from mesh_gateway import adapter
 from tests.meshtastic_harness import (
     StubInboundTransport,
     cfg,
