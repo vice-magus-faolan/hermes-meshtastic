@@ -54,46 +54,48 @@ RUN set -eu; \
     chown -R 65532:65532 /opt/hermes
 
 # The real plugin ships a pyproject.toml, which always makes it a uv workspace
-# member, and that solve preloads every Git and URL source in core's universal
-# lock. The metadata-only stand-in above had its requirements met by its own
+# member. The metadata-only stand-in above had its requirements met by its own
 # install, so it never ran that solve. Warm it with the real plugin's shape. Run
 # as the owner so new cache entries need no recursive chown: this layer holds
-# only the cache delta, and the throwaway home and its generation are removed.
+# only the cache delta and the tiny stand-in source; its throwaway home and
+# generation are removed.
 USER 65532:65532
 RUN set -eu; \
-    warm=$(mktemp -d /tmp/warm.XXXXXX); mkdir -p "$warm/home/cache" "$warm/plugin"; \
+    plugin=/tmp/warm-plugin; warm=$(mktemp -d /tmp/warm.XXXXXX); \
+    mkdir -p "$plugin" "$warm/home/cache"; \
     ln -s /opt/hermes/uv-cache "$warm/home/cache/uv"; \
     printf '%s\n' 'name: warm-workspace' 'version: 0.0.0' 'manifest_version: 2' 'api_version: 1' \
         'description: Test-image workspace cache warm-up.' 'python_dependencies:' \
         '  - "meshtastic>=2.7,<3"' '  - "pypubsub>=4,<5"' '  - "requests>=2.31,<3"' \
-        > "$warm/plugin/plugin.yaml"; \
+        > "$plugin/plugin.yaml"; \
     printf '%s\n' '[project]' 'name = "warm-workspace"' 'version = "0.0.0"' \
         'requires-python = ">=3.11"' \
         'dependencies = ["meshtastic>=2.7,<3", "requests>=2.31,<3", "pypubsub>=4,<5"]' \
-        '[tool.setuptools]' 'packages = []' > "$warm/plugin/pyproject.toml"; \
-    printf 'def register(ctx):\n    pass\n' > "$warm/plugin/__init__.py"; \
-    git -C "$warm/plugin" init --quiet --initial-branch=main; \
-    git -C "$warm/plugin" add --all; \
-    git -C "$warm/plugin" -c user.name=warm -c user.email=warm@example.invalid \
-        commit --quiet -m warm; \
+        '[tool.setuptools]' 'packages = []' > "$plugin/pyproject.toml"; \
+    printf 'def register(ctx):\n    pass\n' > "$plugin/__init__.py"; \
+    git -C "$plugin" init --quiet --initial-branch=main; \
+    git -C "$plugin" add --all; \
+    git -C "$plugin" -c user.name=warm -c user.email=warm@example.invalid commit --quiet -m warm; \
     export HOME="$warm" XDG_CACHE_HOME="$warm/xdg" HERMES_HOME="$warm/home" \
         PYTHONPATH=/opt/hermes PYTHONDONTWRITEBYTECODE=1; \
-    /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$warm/plugin" \
+    /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$plugin" \
         --yes-deps --no-enable </dev/null; \
     /opt/runtime/bin/python -P -m hermes_cli.main plugins enable warm-workspace </dev/null; \
-    want=$(grep -c '^source = { git = ' /opt/hermes/uv.lock); \
-    have=$(find /opt/hermes/uv-cache/git-v1/db -mindepth 1 -maxdepth 1 | wc -l); \
-    url=$(find /opt/hermes/uv-cache -maxdepth 5 -path '*kittentts*' -print -quit); \
-    echo "warm: lock git sources $want, cached git $have, kittentts ${url:-missing}"; \
-    if [ "$have" -lt "$want" ] || [ -z "$url" ]; then \
-        find "$warm" /opt/hermes/uv-cache -maxdepth 6 -type d -name 'git-v*' -print; \
-        find "$warm/home" -maxdepth 2 -print | head -40; exit 1; \
-    fi; \
     rm -rf "$warm"
 
 ENV PATH=/opt/runtime/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONPATH=/opt/hermes:/opt/check-tools PYTHONDONTWRITEBYTECODE=1 \
     HOME=/scratch HERMES_HOME=/scratch/hermes TMPDIR=/scratch \
     XDG_CACHE_HOME=/scratch/cache UV_OFFLINE=1 PIP_NO_INDEX=1
-USER 65532:65532
+# Rehearse the tests' offline admission before any candidate runs: a fresh home
+# under the test environment, no network, PM seeding its machine cache from the
+# shipped payload. A gap in the warm-up fails here with uv's own diagnosis.
+RUN --network=none set -eu; \
+    rehearsal=$(mktemp -d /tmp/offline.XXXXXX); \
+    export TMPDIR=/tmp HOME="$rehearsal" XDG_CACHE_HOME="$rehearsal/xdg" \
+        HERMES_HOME="$rehearsal/hermes"; \
+    python -P -m hermes_cli.main plugins install file:///tmp/warm-plugin \
+        --yes-deps --no-enable </dev/null; \
+    python -P -m hermes_cli.main plugins enable warm-workspace </dev/null; \
+    rm -rf "$rehearsal" /tmp/warm-plugin
 WORKDIR /scratch
