@@ -639,6 +639,10 @@ def register(ctx) -> None:
         cron_deliver_env_var="MESHTASTIC_HOME_CHANNEL",
         allowed_users_env="MESHTASTIC_DM_ALLOWLIST",
         allow_all_env="MESHTASTIC_ALLOW_ALL_USERS",
+        # A configured DM allowlist means unknown senders are dropped silently.
+        # Without this, env-only setups answer strangers with a pairing code
+        # over the radio.
+        allowlist_suppresses_pairing=True,
         max_message_length=200,
         emoji="📡",
         pii_safe=False,
