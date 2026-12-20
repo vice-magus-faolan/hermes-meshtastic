@@ -80,6 +80,13 @@ def run_installed(python, *args, cwd=SCRATCH):
 def main():
     home = Path(os.environ["HERMES_HOME"])
     assert home.parent == SCRATCH and not (home / "plugins" / KEY).exists()
+    # PM keeps its machine uv cache under HERMES_HOME. Stand in for a host whose
+    # cache is already warm: the image's online stage resolved every core and
+    # plugin source into the shipped cache, exactly as the Dockerfile warm-up does.
+    machine_cache = home / "cache" / "uv"
+    assert not machine_cache.exists(), machine_cache
+    machine_cache.parent.mkdir(parents=True, exist_ok=True)
+    machine_cache.symlink_to(CORE / "uv-cache", target_is_directory=True)
     # Disposable update source. Its first commit is built only from the exact
     # tested archive; the successor changes just an observable README marker.
     repo = SCRATCH / "fixture" / KEY
