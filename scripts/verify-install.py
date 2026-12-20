@@ -1,4 +1,4 @@
-"""Exercise native PM publication and test the runtime it selected, all offline."""
+"""Exercise native PM install, enable and update, then test the runtime PM selected."""
 
 import json
 import os
@@ -66,7 +66,7 @@ def selected_python():
     environment, = environments
     assert environment.is_absolute() and environment.is_dir(), environment
     assert environment.is_relative_to(SCRATCH) or environment.is_relative_to(CORE), environment
-    assert environment.resolve() not in (Path("/opt/runtime"), Path("/opt/pm-seed"))
+    assert not environment.resolve().is_relative_to(Path("/opt/runtime")), "core runtime"
     python = environment / "bin" / "python"
     assert os.access(python, os.X_OK), python
     return python
@@ -80,10 +80,6 @@ def run_installed(python, *args, cwd=SCRATCH):
 def main():
     home = Path(os.environ["HERMES_HOME"])
     assert home.parent == SCRATCH and not (home / "plugins" / KEY).exists()
-    # PM seeds its machine uv cache under HERMES_HOME from the shipped payload
-    # cache the image warmed online; the fixture must not pre-create it.
-    machine_cache = home / "cache" / "uv"
-    assert not machine_cache.exists(), machine_cache
     # Disposable update source. Its first commit is built only from the exact
     # tested archive; the successor changes just an observable README marker.
     repo = SCRATCH / "fixture" / KEY
@@ -100,17 +96,13 @@ def main():
     cli("install", repo.as_uri(), "--yes-deps", "--no-enable")
     verify_checkout(installed, first)
     run(sys.executable, "-P", SOURCE / "scripts" / "verify-installed.py", "disabled", PYTHON_MINOR)
-    try:
-        cli("enable", KEY)
-    except subprocess.CalledProcessError:
-        report_uv_caches(machine_cache)
-        raise
+    cli("enable", KEY)
     check_enabled(selected_python())
 
-    marker = "\nOffline update fixture marker.\n"
+    marker = "\nUpdate fixture marker.\n"
     with (repo / "README.md").open("a", encoding="utf-8") as stream:
         stream.write(marker)
-    second = commit(repo, "Advance offline update fixture")
+    second = commit(repo, "Advance update fixture")
     assert first != second and revision(installed) == first
     print(f"PM update to local Git fixture {second}", flush=True)
     cli("update", KEY)
@@ -122,19 +114,6 @@ def main():
     run_installed(python, "-m", "hermes_cli.main", "plugins", "doctor", installed, "--ci")
     check_enabled(python)
     run_installed(python, "-m", "pytest", "-ra", "-p", "no:cacheprovider", "tests", cwd=SOURCE)
-
-
-def report_uv_caches(machine_cache):
-    # Bounded evidence for an offline admission failure: which uv caches exist
-    # and which Git sources they hold. Names only; no file contents.
-    print(f"uv machine cache {machine_cache} -> {machine_cache.resolve()}", file=sys.stderr)
-    for root in (CORE, SCRATCH):
-        for git_dir in sorted(root.rglob("git-v*")):
-            if not git_dir.is_dir() or git_dir.is_relative_to(SCRATCH / "source"):
-                continue
-            for kind in ("db", "checkouts"):
-                names = sorted(p.name for p in (git_dir / kind).glob("*"))
-                print(f"uv {git_dir}/{kind}: {names[:40]}", file=sys.stderr)
 
 
 def check_enabled(python):

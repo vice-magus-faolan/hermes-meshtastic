@@ -9,6 +9,8 @@ permissions:
   contents: read
 
 jobs:
+  # Latest stable Hermes on every supported Python. The required checks are
+  # this job's test (3.11) and test (3.12) contexts.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -22,10 +24,31 @@ jobs:
           persist-credentials: false
           # On pull_request, test the submitted revision, not a synthetic merge.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Verify committed source on real Hermes
+      - name: Verify committed source on stock Hermes v1.0.8
         env:
           VERIFY_PYTHON: ${{ matrix.python-version }}
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          timeout 1200 bash scripts/verify "$VERIFY_PYTHON"
+          timeout 1200 bash scripts/verify "$VERIFY_PYTHON" 1.0.8
+
+  # Earlier stock releases this plugin still supports.
+  compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes-version: ["1.0.7", "0.23.6"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify committed source on stock Hermes v${{ matrix.hermes-version }}
+        env:
+          VERIFY_HERMES: ${{ matrix.hermes-version }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          timeout 1200 bash scripts/verify 3.14 "$VERIFY_HERMES"

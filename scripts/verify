@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify an immutable candidate against the official Hermes runtime, without a radio.
+# Verify the committed candidate on a pinned stock Hermes release, without a radio.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 sha=$(git -C "$root" rev-parse --verify HEAD)
@@ -9,25 +9,22 @@ if [[ -n $porcelain ]]; then
     exit 1
 fi
 python_version=${1:-3.14}
-# Tested stock releases: latest stable first, then the retained baseline.
-hermes_version=${2:-1.0.7}
+# Tested stock releases: latest stable is the default.
+hermes_version=${2:-1.0.8}
 case $hermes_version in
+    1.0.8) hermes_commit=a6a705983d77be85fa50121eb5f7768f4f6c321d ;;
     1.0.7) hermes_commit=364f6582025d4c9c85690e1030924699f175b02d ;;
     0.23.6) hermes_commit=a6d60eda2aa6d0bf59189a79647ca8e35600a141 ;;
     *) hermes_commit= ;;
 esac
 if [[ $# -gt 2 || ! $python_version =~ ^3\.(11|12|13|14)$ || -z $hermes_commit ]]; then
-    printf 'Usage: bash scripts/verify [3.11|3.12|3.13|3.14] [1.0.7|0.23.6]\n' >&2
+    printf 'Usage: bash scripts/verify [3.11|3.12|3.13|3.14] [1.0.8|1.0.7|0.23.6]\n' >&2
     exit 2
 fi
 
-# Unique resource ownership without a host scratch directory or a bind mount.
 read -r nonce </proc/sys/kernel/random/uuid
 name="hermes-meshtastic-verify-$nonce"
 label="io.hermes-meshtastic.verify=$name"
-# The recipe's blob ID keeps a changed Dockerfile from rebinding an older image's tag.
-recipe=$(git -C "$root" rev-parse --short=12 "$sha:tests/Dockerfile")
-image="hermes-meshtastic-tests:hermes-$hermes_version-py$python_version-$recipe"
 
 cleanup() {
     local result=$? failed=0 ids id resource remaining query
@@ -41,7 +38,7 @@ cleanup() {
     else
         failed=1
     fi
-    # No user-defined network or volume is needed. A failed query is not absence.
+    # No user-defined network or volume is created. A failed query is not absence.
     for resource in container volume network; do
         args=()
         if [[ $resource == container ]]; then args+=(--all); fi
@@ -60,18 +57,33 @@ trap 'exit 143' TERM
 
 printf 'Candidate %s | Hermes v%s (%s) | Python %s | resource label %s\n' \
     "$sha" "$hermes_version" "$hermes_commit" "$python_version" "$label"
-# No build-context directory: the only build input is the committed Dockerfile.
-# Plain progress keeps each step's output in the log, so a failed online stage shows why.
-git -C "$root" show "$sha:tests/Dockerfile" | timeout --kill-after=5 900 docker build --progress=plain \
-    --build-arg "PYTHON_VERSION=$python_version" --build-arg "HERMES_TAG=v$hermes_version" \
-    --build-arg "HERMES_COMMIT=$hermes_commit" --tag "$image" - >&2
+# The tool base holds no Hermes, so one image serves every pinned release.
+# VERIFY_IMAGE may name an existing compatible local tool image instead.
+if [[ -n ${VERIFY_IMAGE:-} ]]; then
+    image=$VERIFY_IMAGE
+else
+    recipe=$(git -C "$root" rev-parse --short=12 "$sha:tests/Dockerfile")
+    image="hermes-meshtastic-tools:py$python_version-$recipe"
+    if ! timeout 8 docker image inspect "$image" >/dev/null 2>&1; then
+        # No build context: the committed Dockerfile is the only input.
+        git -C "$root" show "$sha:tests/Dockerfile" | timeout --kill-after=5 900 docker build \
+            --progress=plain --build-arg "PYTHON_VERSION=$python_version" --tag "$image" - >&2
+    fi
+fi
 image_id=$(timeout 8 docker image inspect --format '{{.Id}}' "$image")
-printf 'Built verification image %s\n' "$image_id"
+printf 'Tool image %s (%s)\n' "$image" "$image_id"
 
-# Inline bootstrap only stages the archive. Every product check lives in the tested snapshot.
-git -C "$root" archive --format=tar "$sha" | timeout --kill-after=5 240 docker run --pull never --rm --interactive \
-    --name "$name" --label "$label" --network none --cap-drop ALL \
+# Non-root, no host mounts, ordinary bridge networking. Hermes and its runtime
+# live only in this container's tmpfs mounts and disappear with it.
+owned=rw,exec,uid=65532,gid=65532,mode=0755
+git -C "$root" archive --format=tar "$sha" | timeout --kill-after=5 900 docker run --pull never --rm --interactive \
+    --name "$name" --label "$label" --user 65532:65532 --cap-drop ALL \
     --security-opt no-new-privileges --tmpfs /scratch:rw,exec,mode=1777 \
+    --tmpfs "/opt/hermes:$owned" --tmpfs "/opt/runtime:$owned" \
+    --env HOME=/scratch --env TMPDIR=/scratch --env XDG_CACHE_HOME=/scratch/cache \
+    --env HERMES_HOME=/scratch/hermes --env PYTHONDONTWRITEBYTECODE=1 \
+    --env PATH=/opt/runtime/venv/bin:/usr/local/bin:/usr/bin:/bin \
+    --env PYTHONPATH=/opt/hermes:/opt/check-tools \
     "$image_id" bash -euo pipefail -c '
         umask 022
         cat > /scratch/source.tar
