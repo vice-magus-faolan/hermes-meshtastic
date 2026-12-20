@@ -9,8 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  # Latest stable Hermes on every supported Python. The required checks are
-  # this job's test (3.11) and test (3.12) contexts.
+  # Latest stable Hermes, bootstrapped with each supported Python. The matrix
+  # sets only the bootstrap interpreter; Hermes' package manager chooses the
+  # runtime the tests use (3.14.9 in all six jobs of the first run). The
+  # required checks are this job's test (3.11) and test (3.12) contexts.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 25
