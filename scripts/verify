@@ -61,9 +61,11 @@ trap 'exit 143' TERM
 printf 'Candidate %s | Hermes v%s (%s) | Python %s | resource label %s\n' \
     "$sha" "$hermes_version" "$hermes_commit" "$python_version" "$label"
 # No build-context directory: the only build input is the committed Dockerfile.
-image_id=$(git -C "$root" show "$sha:tests/Dockerfile" | timeout --kill-after=5 900 docker build --quiet \
+# Plain progress keeps each step's output in the log, so a failed online stage shows why.
+git -C "$root" show "$sha:tests/Dockerfile" | timeout --kill-after=5 900 docker build --progress=plain \
     --build-arg "PYTHON_VERSION=$python_version" --build-arg "HERMES_TAG=v$hermes_version" \
-    --build-arg "HERMES_COMMIT=$hermes_commit" --tag "$image" -)
+    --build-arg "HERMES_COMMIT=$hermes_commit" --tag "$image" - >&2
+image_id=$(timeout 8 docker image inspect --format '{{.Id}}' "$image")
 printf 'Built verification image %s\n' "$image_id"
 
 # Inline bootstrap only stages the archive. Every product check lives in the tested snapshot.
