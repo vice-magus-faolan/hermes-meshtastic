@@ -25,7 +25,9 @@ fi
 read -r nonce </proc/sys/kernel/random/uuid
 name="hermes-meshtastic-verify-$nonce"
 label="io.hermes-meshtastic.verify=$name"
-image="hermes-meshtastic-tests:hermes-$hermes_version-py$python_version"
+# The recipe's blob ID keeps a changed Dockerfile from rebinding an older image's tag.
+recipe=$(git -C "$root" rev-parse --short=12 "$sha:tests/Dockerfile")
+image="hermes-meshtastic-tests:hermes-$hermes_version-py$python_version-$recipe"
 
 cleanup() {
     local result=$? failed=0 ids id resource remaining query

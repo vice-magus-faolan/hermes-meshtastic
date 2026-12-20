@@ -6,30 +6,34 @@ ARG HERMES_TAG
 ARG HERMES_COMMIT
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash build-essential ca-certificates git
+    bash build-essential ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
 ENV HERMES_RUNTIME_DIR=/opt/hermes/tools
 WORKDIR /opt/hermes
-RUN test -n "$HERMES_TAG" && test -n "$HERMES_COMMIT" \
-    && git clone --depth 1 --branch "$HERMES_TAG" https://github.com/NousResearch/hermes-agent.git . \
-    && test "$(git rev-parse HEAD)" = "$HERMES_COMMIT" \
-    && python -m pm.build_env --source /opt/hermes --export-requirements /opt/requirements.txt \
-       --cache /opt/hermes/uv-cache \
-    && python -m pm.build_env --source /opt/hermes --requirements /opt/requirements.txt \
-       --lock /opt/hermes/uv.lock --out /opt/runtime --cache /opt/hermes/uv-cache \
-    && ln -s /opt/runtime /opt/hermes/.venv \
-    && ln -s /scratch/source /source \
-    && python -m pm.build_env --out /opt/pm-seed --cache /opt/hermes/uv-cache \
-       --requirement setuptools==84.1.0 --requirement wheel==0.48.0 \
-       --requirement meshtastic==2.7.11 --requirement pypubsub==4.0.7 \
-       --requirement 'requests>=2.31,<3' \
-    && python -m pip install --no-cache-dir --target /opt/check-tools pytest==9.2.0 ruff==0.16.9
-
-# Warm the shipped uv cache through the release's own plugin admission. Newer
-# PM releases re-lock core plus plugin dependencies when a plugin is enabled,
-# which needs every Git source in core's universal lock. A candidate-free stand-in
+# One fail-fast layer prepares the stock runtime, warms its shipped uv cache and
+# assigns ownership. Splitting these steps made the final recursive chown copy
+# the whole install and cache into a second layer.
+#
+# Cache warming goes through the release's own plugin admission. Newer PM
+# releases re-lock core plus plugin dependencies when a plugin is enabled, which
+# needs every Git source in core's universal lock. A candidate-free stand-in
 # declaring the same requirements runs install and enable online here; its
 # throwaway home points its machine cache at the shipped seed, then is removed.
 RUN set -eu; \
+    test -n "$HERMES_TAG"; test -n "$HERMES_COMMIT"; \
+    git clone --depth 1 --branch "$HERMES_TAG" https://github.com/NousResearch/hermes-agent.git .; \
+    test "$(git rev-parse HEAD)" = "$HERMES_COMMIT"; \
+    python -m pm.build_env --source /opt/hermes --export-requirements /opt/requirements.txt \
+        --cache /opt/hermes/uv-cache; \
+    python -m pm.build_env --source /opt/hermes --requirements /opt/requirements.txt \
+        --lock /opt/hermes/uv.lock --out /opt/runtime --cache /opt/hermes/uv-cache; \
+    ln -s /opt/runtime /opt/hermes/.venv; \
+    ln -s /scratch/source /source; \
+    python -m pm.build_env --out /opt/pm-seed --cache /opt/hermes/uv-cache \
+        --requirement setuptools==84.1.0 --requirement wheel==0.48.0 \
+        --requirement meshtastic==2.7.11 --requirement pypubsub==4.0.7 \
+        --requirement 'requests>=2.31,<3'; \
+    python -m pip install --no-cache-dir --target /opt/check-tools pytest==9.2.0 ruff==0.16.9; \
     warm=/opt/warm; mkdir -p "$warm/home/cache" "$warm/plugin"; \
     ln -s /opt/hermes/uv-cache "$warm/home/cache/uv"; \
     printf '%s\n' 'name: warm-cache' 'version: 0.0.0' 'manifest_version: 2' 'api_version: 1' \
@@ -41,10 +45,11 @@ RUN set -eu; \
     git -C "$warm/plugin" add --all; \
     git -C "$warm/plugin" -c user.name=warm -c user.email=warm@example.invalid \
         commit --quiet -m warm; \
-    export HERMES_HOME="$warm/home" PYTHONPATH=/opt/hermes; \
-    /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$warm/plugin" \
+    HERMES_HOME="$warm/home" PYTHONPATH=/opt/hermes \
+        /opt/runtime/bin/python -P -m hermes_cli.main plugins install "file://$warm/plugin" \
         --yes-deps --no-enable </dev/null; \
-    /opt/runtime/bin/python -P -m hermes_cli.main plugins enable warm-cache </dev/null; \
+    HERMES_HOME="$warm/home" PYTHONPATH=/opt/hermes \
+        /opt/runtime/bin/python -P -m hermes_cli.main plugins enable warm-cache </dev/null; \
     rm -rf "$warm"; \
     chown -R 65532:65532 /opt/hermes
 
