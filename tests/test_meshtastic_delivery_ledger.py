@@ -176,10 +176,11 @@ def test_final_reply_ledger_never_replays(native_adapter, tmp_path, monkeypatch,
 class _Finals:
     """Ledgered finals on one connected adapter, recorded against one inert radio."""
 
-    def __init__(self, adapter, transport, monkeypatch, radio):
+    def __init__(self, adapter, transport, monkeypatch, radio, replacements=()):
         self.adapter, self.transport, self.monkeypatch, self.radio = (
             adapter, transport, monkeypatch, radio
         )
+        self.replacements = list(replacements)  # Stand-ins for a reconnect's new adapter.
         monkeypatch.setattr(
             adapter, "_send_with_retry", partial(adapter._send_with_retry, base_delay=0.01)
         )
@@ -203,15 +204,18 @@ class _Finals:
         return [(piece, destination, 0) for piece in pieces]
 
 
-def _finals_case(native_adapter, tmp_path, monkeypatch, fault="none"):
-    radio, client = _Radio(fault), _offline_client()
-    adapter, transport = native_adapter(
-        lambda *_: client, text_chunk_bytes=200, chunk_delay_seconds=0.01
-    )
-    monkeypatch.setattr(client, "sendText", radio.send)
+def _finals_case(native_adapter, tmp_path, monkeypatch, fault="none", adapters=1):
+    radio, built = _Radio(fault), []
+    for _ in range(adapters):
+        client = _offline_client()
+        monkeypatch.setattr(client, "sendText", radio.send)
+        built.append(
+            native_adapter(lambda *_, c=client: c, text_chunk_bytes=200, chunk_delay_seconds=0.01)
+        )
     # One ledger store per case; switched only after PM-backed adapter creation.
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-    return _Finals(adapter, transport, monkeypatch, radio)
+    (adapter, transport), *others = built
+    return _Finals(adapter, transport, monkeypatch, radio, [extra for extra, _ in others])
 
 
 def _reply(tag):
@@ -311,7 +315,7 @@ def test_identical_text_to_another_destination_is_not_recovered(
 def test_recovery_after_the_sending_adapter_is_gone(
     native_adapter, tmp_path, monkeypatch, fault, successor
 ):
-    finals = _finals_case(native_adapter, tmp_path, monkeypatch, fault)
+    finals = _finals_case(native_adapter, tmp_path, monkeypatch, fault, adapters=2)
     reply = _reply(fault)
     expected = int(fault == "link-down" and successor == "replacement-adapter")
 
@@ -322,9 +326,7 @@ def test_recovery_after_the_sending_adapter_is_gone(
         if successor == "restart":  # A new process remembers nothing this one proved.
             module = import_module(type(finals.adapter).__module__)
             monkeypatch.setattr(module, "_KNOWN_UNSENT", module._KnownUnsentReplies())
-        client = _offline_client()
-        client.sendText = finals.radio.send
-        replacement, _ = native_adapter(lambda *_: client, text_chunk_bytes=200)
+        (replacement,) = finals.replacements
         assert await replacement.connect()
         try:
             before = list(finals.radio.attempted)
