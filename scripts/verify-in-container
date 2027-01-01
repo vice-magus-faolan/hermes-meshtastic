@@ -48,10 +48,11 @@ fi
 for script in scripts/verify scripts/verify-in-container; do bash -n "$script"; done
 /opt/check-tools/bin/ruff check --no-cache --select E4,E7,E9,F,B012 \
     __init__.py mesh_gateway scripts tests
-# New verifier and gateway-policy functions must pass the provisional threshold.
-# Existing product/test complexity is reported separately; not a refactor mandate.
+# New verifier, gateway-policy and greeter functions must pass the provisional
+# threshold. Older product/test complexity is reported separately; not a refactor mandate.
 /opt/check-tools/bin/ruff check --no-cache --select C901 \
-    --config 'lint.mccabe.max-complexity = 10' scripts tests/test_meshtastic_gateway_policy.py
+    --config 'lint.mccabe.max-complexity = 10' scripts tests/test_meshtastic_gateway_policy.py \
+    mesh_gateway/greeter.py mesh_gateway/longfast.py tests/test_longfast_greeter.py
 /opt/check-tools/bin/ruff check --no-cache --exit-zero --select C901 \
     --config 'lint.mccabe.max-complexity = 10' __init__.py mesh_gateway tests
 python -P /source/scripts/verify-install.py

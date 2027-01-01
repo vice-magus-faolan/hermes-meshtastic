@@ -11,6 +11,37 @@ python_dependencies:
   - "pypubsub>=4,<5"
   - "requests>=2.31,<3"
 
+# Stored under plugins.entries.hermes-meshtastic.settings. See docs/longfast-greeter.md.
+config_schema:
+  longfast_greeter_enabled:
+    type: bool
+    default: false
+    description: "Observe direct LongFast neighbors. Transmits nothing by itself"
+  longfast_greeter_public_greetings:
+    type: bool
+    default: false
+    description: "Also greet new and returning neighbors on the public LongFast channel"
+  longfast_greeter_learning_hours:
+    type: float
+    default: 24
+    description: "Hours of silent listening before anyone counts as new (1..720)"
+  longfast_greeter_return_days:
+    type: float
+    default: 7
+    description: "Days without hearing a neighbor directly before it is welcomed back (1..365)"
+  longfast_greeter_cooldown_minutes:
+    type: float
+    default: 15
+    description: "Minimum minutes between greetings (5..1440)"
+  longfast_greeter_max_per_hour:
+    type: int
+    default: 2
+    description: "Most greetings in any hour of listening (1..6)"
+  longfast_greeter_max_channel_utilization:
+    type: float
+    default: 20
+    description: "Stay silent at or above this reported channel utilization percent (1..25)"
+
 requires_env:
   - name: MESHTASTIC_TRANSPORT
     description: "Transport type: serial, http, or tcp"

@@ -1,0 +1,1029 @@
+"""Drive the built-in LongFast greeter from real SDK frames to an inert radio.
+
+Serialized ``FromRadio`` frames enter the official SDK client, cross its receive
+bus into the adapter that the installed plugin registered, and leave as decoded
+``ToRadio`` packets captured where the SDK would write to the socket. The model is
+replaced at Hermes' own request function. Only clocks are simulated.
+"""
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import asynccontextmanager
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from gateway.config import PlatformConfig
+from hermes_cli.plugins import discover_plugins
+from meshtastic import BROADCAST_NUM, publishingThread
+from meshtastic.protobuf import (
+    channel_pb2,
+    config_pb2,
+    mesh_pb2,
+    portnums_pb2,
+    telemetry_pb2,
+)
+from meshtastic.tcp_interface import TCPInterface
+
+from mesh_gateway.config_schema import ConfigValidationError
+from mesh_gateway.greeter import (
+    _AUTHORED_LINES,
+    GreeterSettings,
+    GreeterState,
+    _on_air_line,
+    parse_settings,
+)
+from mesh_gateway.longfast import plain_name, verify_longfast
+
+LOCAL, FRIEND, STRANGER = 0x12345670, 0x12345671, 0x12345672
+FIRST_NEIGHBOR = 0x20000001
+LONGFAST, PRIVATE = 2, 0  # the public channel is deliberately not index 0
+HOUR, DAY = 3600.0, 86400.0
+HOME = Path(os.environ["HERMES_HOME"])
+MODEL_LINE = "Solid copy on this end."
+Port = portnums_pb2.PortNum
+
+
+def _radio_client():
+    """An official TCP client configured as a connected radio, with no socket."""
+
+    client = TCPInterface(hostname="127.0.0.1", connectNow=False, noProto=False)
+    client.myInfo = mesh_pb2.MyNodeInfo(my_node_num=LOCAL)
+    client.localNode.nodeNum = LOCAL
+    client.nodes, client.nodesByNum = {}, {}
+    lora = client.localNode.localConfig.lora
+    lora.use_preset = True
+    lora.modem_preset = config_pb2.Config.LoRaConfig.ModemPreset.LONG_FAST
+    lora.hop_limit = 3
+    client.localNode.channels = [
+        _channel(PRIVATE, "Home", b"k" * 32, "PRIMARY"),
+        _channel(1, "", b"", "DISABLED"),
+        _channel(LONGFAST, "LongFast", b"\x01", "SECONDARY"),
+    ]
+    client.isConnected.set()
+    return client
+
+
+def _channel(index, name, psk, role):
+    settings = channel_pb2.ChannelSettings(name=name, psk=psk)
+    return channel_pb2.Channel(index=index, settings=settings, role=role)
+
+
+class Station:
+    """One simulated gateway process around the installed plugin and its radio."""
+
+    def __init__(self, monkeypatch):
+        self._patch = monkeypatch
+        self.wall, self.mono = time.time(), 1000.0
+        self.sent, self.prompts, self.turns = [], [], []
+        self.model = self._model
+        self.on_write = None
+        self.client = self.adapter = self.greeter = None
+        self._packet_id = 100
+
+    async def _model(self, **request):
+        del request
+        return MODEL_LINE
+
+    async def boot(self, *, rediscover=False):
+        """Connect the registered adapter with a greeter that remembers nothing.
+
+        Rediscovery loads the plugin again as a new process would. It rescans
+        every stock plugin, which takes seconds, so only the restart test uses it.
+        """
+
+        if rediscover:
+            discover_plugins(force=True)
+        from gateway.platform_registry import platform_registry
+
+        config = PlatformConfig(enabled=True, extra={
+            "transport": "tcp", "tcp_host": "127.0.0.1", "node_name": "Base One",
+            "dm_policy": "allowlist", "dm_allowlist": [f"!{FRIEND:08x}"],
+            "group_policy": "disabled",
+        })
+        installed = type(platform_registry.create_adapter("meshtastic", config)).__module__
+        package = import_module(installed).__package__
+        self.client = _radio_client()
+        self._patch.setattr(self.client, "_sendToRadioImpl", self._write)
+        self._patch.setattr(
+            import_module(".transport", package), "_default_tcp_client_factory",
+            lambda *_: self.client,
+        )
+        self._patch.setattr(
+            import_module(".greeter", package), "time",
+            SimpleNamespace(time=lambda: self.wall, monotonic=lambda: self.mono),
+        )
+        self._patch.setattr("agent.auxiliary_client.async_call_llm", self._call_model)
+        self.adapter = platform_registry.create_adapter("meshtastic", config)
+        self.greeter = self.adapter._greeter
+        self.greeter.__init__(self.greeter._ctx, self.greeter._home)
+        self.adapter._transport._keepalive_enabled = False
+        self.adapter.set_message_handler(self._turn)
+        assert await self.adapter.connect()
+        # The link opened in real time; packets heard from now on are newer.
+        self.wall = max(self.wall, time.time())
+
+    async def shut_down(self):
+        if self.adapter is not None:
+            await self.adapter.disconnect()
+            self.adapter = None
+
+    async def reboot(self, *, down=0.0, rediscover=False):
+        await self.shut_down()
+        self.pass_time(down)
+        await self.boot(rediscover=rediscover)
+
+    async def _turn(self, event):
+        self.turns.append(event.text)
+        return f"re: {event.text}"
+
+    async def _call_model(self, **request):
+        self.prompts.append(request)
+        text = await self.model(**request)
+        message = SimpleNamespace(content=text)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None, model="m")
+
+    def _write(self, to_radio):
+        if to_radio.HasField("packet"):
+            self.sent.append(mesh_pb2.MeshPacket.FromString(to_radio.packet.SerializeToString()))
+            if self.on_write is not None:
+                self.on_write()
+
+    # Time and air ------------------------------------------------------------
+
+    def pass_time(self, seconds):
+        self.wall += seconds
+        self.mono += seconds
+
+    async def listen(self, seconds):
+        """Let time pass with the link up, as the greeter's own ticker would see it."""
+
+        self.pass_time(seconds)
+        await self.greeter._refresh()
+
+    def packet(self, sender=FIRST_NEIGHBOR, port="POSITION_APP", payload=b"", **overrides):
+        """A broadcast heard directly over LoRa unless ``overrides`` say otherwise."""
+
+        self._packet_id += 1
+        values = {
+            "to": BROADCAST_NUM, "channel": LONGFAST, "id": self._packet_id, "hop_start": 3,
+            "hop_limit": 3, "rx_rssi": -71, "rx_snr": 6.5, "rx_time": int(self.wall),
+        } | overrides
+        frame = mesh_pb2.FromRadio()
+        setattr(frame.packet, "from", sender)
+        for name, value in values.items():
+            setattr(frame.packet, name, value)
+        frame.packet.decoded.portnum = Port.Value(port)
+        frame.packet.decoded.payload = payload
+        return frame
+
+    async def receive(self, frame, client=None):
+        """Deliver one frame and wait until the gateway has finished with it."""
+
+        (client or self.client)._handleFromRadio(frame.SerializeToString())
+        loop, published = asyncio.get_running_loop(), asyncio.Event()
+        publishingThread.queueWork(lambda: loop.call_soon_threadsafe(published.set))
+        await asyncio.wait_for(published.wait(), 5)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        await self.settle()
+
+    async def settle(self):
+        async with asyncio.timeout(10):
+            while len(self.greeter._tasks) > 1:  # everything but the ticker
+                await asyncio.sleep(0.005)
+
+    async def hear(self, sender, name="Trail Node", **overrides):
+        user = mesh_pb2.User(id=f"!{sender:08x}", long_name=name, short_name="TN")
+        await self.receive(
+            self.packet(sender, "NODEINFO_APP", user.SerializeToString(), **overrides)
+        )
+
+    async def report_load(self, percent=5.0, **overrides):
+        telemetry = telemetry_pb2.Telemetry()
+        telemetry.device_metrics.channel_utilization = percent
+        telemetry.device_metrics.air_util_tx = 0.5
+        fields = {"rx_rssi": 0, "rx_snr": 0, "hop_start": 0, "channel": 0} | overrides
+        await self.receive(
+            self.packet(LOCAL, "TELEMETRY_APP", telemetry.SerializeToString(), **fields)
+        )
+
+    # Evidence ----------------------------------------------------------------
+
+    @property
+    def greetings(self):
+        return [p.decoded.payload.decode() for p in self.sent if p.to == BROADCAST_NUM]
+
+    def report(self):
+        return self.greeter.report()
+
+    def saved(self):
+        return json.loads(_state_file().read_text(encoding="utf-8"))
+
+
+def _state_file():
+    found = list((HOME / "plugin-data").rglob("state.json"))
+    assert len(found) == 1, found
+    return found[0]
+
+
+def configure(**settings):
+    """Write plugin settings where ``hermes config set`` would."""
+
+    path = HOME / "config.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    entry = config.setdefault("plugins", {}).setdefault("entries", {})
+    entry["hermes-meshtastic"] = {
+        "settings": {f"longfast_greeter_{name}": value for name, value in settings.items()}
+    }
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+
+PASSIVE = {"enabled": True}
+ACTIVE = {"enabled": True, "public_greetings": True}
+
+
+@pytest.fixture
+def station(monkeypatch, registered_platform):
+    path = HOME / "config.yaml"
+    original = path.read_bytes()
+    shutil.rmtree(HOME / "plugin-data", ignore_errors=True)
+
+    @asynccontextmanager
+    async def run(*, learned=True, **settings):
+        if settings:
+            configure(**settings)
+        running = Station(monkeypatch)
+        await running.boot()
+        try:
+            if learned:
+                await running.listen(25 * HOUR)
+                await running.report_load()
+            yield running
+        finally:
+            await running.shut_down()
+
+    yield run
+    monkeypatch.undo()
+    path.write_bytes(original)
+    shutil.rmtree(HOME / "plugin-data", ignore_errors=True)
+
+
+def test_ships_off_and_leaves_no_trace(station):
+    async def exercise():
+        async with station() as air:
+            await air.hear(FIRST_NEIGHBOR)
+            await air.listen(25 * HOUR)
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert air.report()["mode"] == "off"
+        assert air.sent == [] and air.prompts == []
+        assert not list((HOME / "plugin-data").rglob("state.json"))
+
+    asyncio.run(exercise())
+
+
+def test_passive_learns_counts_and_never_transmits_then_active_greets(station):
+    async def exercise():
+        async with station(learned=False, **PASSIVE) as air:
+            # The neighborhood that was already there is learned in silence.
+            for offset in range(3):
+                await air.hear(FIRST_NEIGHBOR + offset, name=f"Regular {offset}")
+            await air.listen(25 * HOUR)
+            await air.report_load(7.5)
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.report()["would_greet"] == 0
+            await air.hear(FIRST_NEIGHBOR + 9, name="Passive Newcomer")
+            report = air.report()
+            assert report["mode"] == "passive" and report["status"] == "verified"
+            assert report["observed_hours"] == 25.0
+            assert report["distinct_neighbors"] == 4
+            assert (report["new_neighbors"], report["would_greet"]) == (1, 1)
+            load = report["channel_load"]
+            assert (load["latest_percent"], load["samples"], load["max_percent"]) == (7.5, 1, 7.5)
+            assert air.sent == [] and air.prompts == []
+
+            # Enabling greetings owes nothing to neighbors already counted.
+            configure(**ACTIVE)
+            await air.listen(HOUR)
+            await air.report_load()
+            for sender in (FIRST_NEIGHBOR, FIRST_NEIGHBOR + 9):
+                await air.hear(sender)
+            assert air.sent == []
+
+            await air.hear(FIRST_NEIGHBOR + 10, name="Ridge Runner")
+            (packet,) = air.sent
+            assert packet.to == BROADCAST_NUM and packet.channel == LONGFAST
+            assert packet.decoded.portnum == Port.TEXT_MESSAGE_APP
+            assert packet.hop_limit == 0 and not packet.want_ack
+            assert air.greetings == [
+                "Ridge Runner, welcome to LongFast. Base One here, an automated station. "
+                + MODEL_LINE
+            ]
+            # The model request is one fixed prompt: no peer, tools or history.
+            (request,) = air.prompts
+            (message,) = request["messages"]
+            assert message["role"] == "user" and "Ridge" not in json.dumps(request["messages"])
+            assert not request.get("tools") and request["max_tokens"] <= 200
+            assert request["provider"] is None and request["model"] is None
+            assert air.turns == []
+
+            # Repeats and later packets from the same neighbor stay silent.
+            await air.hear(FIRST_NEIGHBOR + 10, name="Renamed")
+            await air.listen(2 * HOUR)
+            await air.hear(FIRST_NEIGHBOR + 10)
+            assert len(air.sent) == 1 and air.report()["greeting_outcomes"] == {"submitted": 1}
+
+    asyncio.run(exercise())
+
+
+def test_return_is_measured_from_last_hearing_not_last_greeting(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
+            # Heard daily for ten days: long after the greeting, never absent.
+            for _ in range(10):
+                await air.listen(DAY)
+                await air.hear(FIRST_NEIGHBOR)
+            await air.listen(6.9 * DAY)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR)
+            assert len(air.greetings) == 1
+
+            await air.listen(7 * DAY)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
+            await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
+            assert len(air.greetings) == 2
+            assert air.greetings[1].startswith("Ridge Runner, good to hear you again. Base One")
+            # A model that repeats itself is replaced, and no absence is disclosed.
+            assert air.greetings[1].split("station. ")[1] in _AUTHORED_LINES
+            assert not any(ch.isdigit() for ch in air.greetings[1])
+            assert air.report()["returning_neighbors"] == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"hop_limit": 2}, "relayed"),
+        ({"hop_limit": 0}, "relayed"),
+        ({"hop_start": 0, "hop_limit": 0}, "hops_unknown"),
+        ({"hop_start": 0}, "hops_unknown"),
+        ({"hop_start": 2}, "hops_unknown"),
+        ({"relay_node": 0x42}, "relayed"),
+        ({"via_mqtt": True}, "not_rf"),
+        ({"rx_rssi": 0}, "not_rf"),
+        ({"transport_mechanism": 6}, "not_rf"),
+        ({"to": STRANGER}, None),
+        ({"to": LOCAL}, "not_broadcast"),
+        ({"channel": PRIVATE}, "other_channel"),
+        ({"id": 0}, "unidentified"),
+        ({"rx_time": 0}, "receive_time_unknown"),
+        ({"rx_time": -600}, "stale"),
+        ({"rx_time": 600}, "stale"),
+        ({"delayed": 2}, "stale"),
+    ],
+)
+def test_only_fresh_direct_rf_broadcasts_count(station, overrides, reason):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            if overrides.get("rx_time"):
+                overrides["rx_time"] += int(air.wall)
+            await air.hear(FIRST_NEIGHBOR, **overrides)
+            report = air.report()
+            assert report["ignored_packets"] == ({reason: 1} if reason else {})
+            assert report["distinct_neighbors"] == 0 and air.sent == []
+            # Control: the same neighbor's next direct packet is accepted.
+            await air.hear(FIRST_NEIGHBOR, relay_node=FIRST_NEIGHBOR & 0xFF)
+            assert len(air.greetings) == 1
+
+    asyncio.run(exercise())
+
+
+def test_cache_other_interfaces_own_packets_and_undecoded_packets_are_not_evidence(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            cached = mesh_pb2.FromRadio()
+            cached.node_info.num = FIRST_NEIGHBOR
+            cached.node_info.user.long_name = "Cached"
+            cached.node_info.last_heard = int(air.wall)
+            await air.receive(cached)
+            foreign = _radio_client()
+            await air.receive(air.packet(), client=foreign)
+            await air.receive(air.packet(LOCAL))
+            sealed = air.packet()
+            sealed.packet.encrypted = b"opaque"
+            await air.receive(sealed)
+            report = air.report()
+            assert report["distinct_neighbors"] == 0
+            assert report["ignored_packets"] == {"undecoded": 1}
+            # The cached name may label a neighbor once it is really heard.
+            await air.receive(air.packet())
+            assert air.greetings[0].startswith("Cached, welcome")
+
+    asyncio.run(exercise())
+
+
+def test_packets_queued_by_the_radio_before_the_link_opened_are_stale(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            opened = air.adapter._transport.live_link()[1]
+            air.wall = opened + 30
+            await air.hear(FIRST_NEIGHBOR, rx_time=int(opened) - 5)
+            assert air.report()["ignored_packets"] == {"stale": 1}
+            assert air.sent == []
+
+    asyncio.run(exercise())
+
+
+def test_unnamed_neighbor_waits_for_its_name_and_is_greeted_once(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.receive(air.packet(FIRST_NEIGHBOR))
+            await air.receive(air.packet(FIRST_NEIGHBOR))
+            assert air.sent == [] and air.report()["new_neighbors"] == 1
+            await air.hear(FIRST_NEIGHBOR, name="Late Name")
+            await air.hear(FIRST_NEIGHBOR, name="Late Name")
+            assert len(air.greetings) == 1 and air.greetings[0].startswith("Late Name,")
+
+            await air.receive(air.packet(FIRST_NEIGHBOR + 1))
+            await air.listen(HOUR)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert len(air.greetings) == 1
+            assert air.report()["suppressed"] == {"no_name": 1}
+
+    asyncio.run(exercise())
+
+
+def test_channel_load_must_be_known_fresh_and_low(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            expected = {}
+
+            async def newcomer(reason):
+                expected[reason] = expected.get(reason, 0) + 1
+                await air.hear(FIRST_NEIGHBOR + sum(expected.values()))
+                assert air.report()["suppressed"] == expected
+
+            await air.report_load(20.0)
+            await newcomer("channel_busy")
+            await air.report_load(4.0)
+            await air.listen(11 * 60)
+            await newcomer("channel_load_unknown")
+            await air.report_load(4.0, rx_time=int(air.wall) - 900)
+            await newcomer("channel_load_unknown")
+            assert air.sent == [] and air.prompts == []
+
+            await air.report_load(4.0)
+            await air.hear(FIRST_NEIGHBOR + 50)
+            # A suppressed neighbor is a regular now; nothing is queued for it.
+            await air.listen(HOUR)
+            await air.report_load(4.0)
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert len(air.sent) == 1
+
+    asyncio.run(exercise())
+
+
+def test_cooldown_and_hourly_cap_hold_across_restart(station):
+    async def exercise():
+        async with station(**ACTIVE, cooldown_minutes=10) as air:
+            await air.hear(FIRST_NEIGHBOR)
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert air.report()["suppressed"] == {"cooldown": 1}
+            await air.listen(11 * 60)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR + 2)
+            assert len(air.sent) == 2
+            await air.listen(11 * 60)
+            await air.reboot(down=60)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR + 3)
+            assert air.report()["suppressed"] == {"cooldown": 1, "hourly_cap": 1}
+            await air.listen(HOUR)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR + 4)
+            assert len(air.sent) == 3
+
+    asyncio.run(exercise())
+
+
+def test_restart_remembers_neighbors_and_stores_only_ids_times_and_totals(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.hear(FIRST_NEIGHBOR, name="Secret Name")
+            position = mesh_pb2.Position(latitude_i=417000000, longitude_i=-876000000)
+            await air.receive(
+                air.packet(FIRST_NEIGHBOR, "POSITION_APP", position.SerializeToString())
+            )
+            before = air.greeter
+            await air.reboot(down=60, rediscover=True)
+            assert air.greeter is not before
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR, name="Secret Name")
+            assert len(air.sent) == 1
+        saved = air.saved()["longfast_greeter"]
+        assert list(saved["neighbors"]) == [f"!{FIRST_NEIGHBOR:08x}"]
+        assert [len(heard) for heard in saved["neighbors"].values()] == [2]
+        text = json.dumps(saved)
+        assert "Secret" not in text and "417" not in text and "latitude" not in text
+        assert _state_file().stat().st_mode & 0o077 == 0
+
+    asyncio.run(exercise())
+
+
+def test_claim_is_saved_before_submission_so_a_crash_never_repeats(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            claimed = []
+
+            async def crash(**_):
+                claimed.extend(air.saved()["longfast_greeter"]["neighbors"])
+                raise asyncio.CancelledError
+
+            air.model = crash
+            await air.hear(FIRST_NEIGHBOR)
+            assert claimed == [f"!{FIRST_NEIGHBOR:08x}"] and air.sent == []
+            air.model = air._model
+            await air.reboot()
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == []
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("interruption", ["restart", "link", "disabled"])
+def test_downtime_brings_no_mass_welcome(station, interruption):
+    async def exercise():
+        async with station(learned=False, **ACTIVE) as air:
+            regulars = range(FIRST_NEIGHBOR, FIRST_NEIGHBOR + 5)
+            for sender in regulars:
+                await air.hear(sender)
+            await air.listen(25 * HOUR)
+            if interruption == "restart":
+                await air.reboot(down=10 * DAY)
+            elif interruption == "link":
+                air.client.isConnected.clear()
+                await air.listen(10 * DAY)
+                air.client.isConnected.set()
+            else:
+                configure(enabled=False, public_greetings=True)
+                await air.listen(10 * DAY)
+                configure(**ACTIVE)
+                await air.listen(0)
+            await air.report_load()
+            # Regulars did not leave; we did. Arrivals meanwhile are learned.
+            for sender in (*regulars, FIRST_NEIGHBOR + 50):
+                await air.hear(sender)
+            assert air.sent == [] and air.report()["returning_neighbors"] == 0
+            await air.listen(25 * HOUR)
+            await air.report_load()
+            for sender in (*regulars, FIRST_NEIGHBOR + 50):
+                await air.hear(sender)
+            assert air.sent == []
+            await air.hear(FIRST_NEIGHBOR + 51)
+            assert len(air.sent) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("jump", [-3 * DAY, 9 * DAY])
+def test_clock_jump_is_not_absence(station, jump):
+    async def exercise():
+        async with station(learned=False, **ACTIVE) as air:
+            await air.hear(FIRST_NEIGHBOR)
+            await air.listen(25 * HOUR)
+            air.wall += jump
+            # Receive times follow the corrected clock on both sides.
+            air.adapter._transport._last_connect_at = None
+            await air.listen(0)
+            air.adapter._transport._last_connect_at = _epoch(air.wall)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR)
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert air.sent == [] and air.report()["returning_neighbors"] == 0
+
+    asyncio.run(exercise())
+
+
+def _epoch(seconds):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(seconds, tz=timezone.utc)
+
+
+def test_another_radio_starts_learning_again(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            air.client.localNode.nodeNum = STRANGER
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.report()["silent_learning_hours_left"] == 24.0
+
+    asyncio.run(exercise())
+
+
+def test_unreadable_state_keeps_the_greeter_silent_and_the_file_intact(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.hear(FIRST_NEIGHBOR)
+            await air.shut_down()
+            damaged = air.saved()
+            damaged["longfast_greeter"]["neighbors"]["not-a-node"] = [1, 1]
+            _state_file().write_text(json.dumps(damaged), encoding="utf-8")
+            await air.boot()
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert air.report()["problem"] == "state_unreadable"
+            assert len(air.sent) == 1
+        assert air.saved() == damaged
+
+    asyncio.run(exercise())
+
+
+def _change_destination(air):
+    channels = air.client.localNode.channels
+    channels[PRIVATE].settings.name, channels[PRIVATE].settings.psk = "", b"\x01"
+    channels[LONGFAST].settings.name = "Home"
+
+
+def _change_preset(air):
+    lora = air.client.localNode.localConfig.lora
+    lora.modem_preset = config_pb2.Config.LoRaConfig.ModemPreset.MEDIUM_FAST
+
+
+def _disable_plugin(air):
+    del air
+    path = HOME / "config.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config["plugins"]["disabled"] = ["hermes-meshtastic"]
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        (lambda air: configure(**PASSIVE), "withdrawn_disabled"),
+        (_disable_plugin, "withdrawn_disabled"),
+        (_change_destination, "withdrawn_destination"),
+        (_change_preset, "withdrawn_destination"),
+        (lambda air: air.client.isConnected.clear(), "withdrawn_destination"),
+        (lambda air: air.pass_time(11 * 60), "withdrawn_channel_load"),
+    ],
+)
+def test_everything_is_checked_again_after_the_model_wait(station, change, outcome):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            async def slow(**_):
+                change(air)
+                return MODEL_LINE
+
+            air.model = slow
+            await air.hear(FIRST_NEIGHBOR)
+            assert len(air.prompts) == 1 and air.sent == []
+            assert air.report()["greeting_outcomes"] == {outcome: 1}
+
+    asyncio.run(exercise())
+
+
+def test_channel_is_verified_in_the_submitting_thread(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            send = air.adapter._transport.send_to_direct_neighbors
+
+            async def delayed(**kwargs):
+                _change_destination(air)
+                return await send(**kwargs)
+
+            air.adapter._transport.send_to_direct_neighbors = delayed
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.report()["greeting_outcomes"] == {"not_sent": 1}
+
+    asyncio.run(exercise())
+
+
+def test_unconfirmed_and_unacknowledged_greetings_are_never_repeated(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            def reset():
+                raise ConnectionResetError("offline reset")
+
+            air.on_write = reset
+            await air.hear(FIRST_NEIGHBOR)
+            air.on_write = None
+            assert len(air.greetings) == 1
+            assert air.report()["greeting_outcomes"] == {"unconfirmed": 1}
+
+            await air.listen(HOUR)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert len(air.greetings) == 2
+            # The radio acknowledged neither. Later writes through the SDK's own
+            # queue, here a heartbeat and a DM, must not carry them again.
+            air.client.sendHeartbeat()
+            await air.receive(
+                air.packet(FRIEND, "TEXT_MESSAGE_APP", b"ping", to=LOCAL, channel=0)
+            )
+            await _until(lambda: any(p.to == FRIEND for p in air.sent))
+            await air.reboot()
+            await air.hear(FIRST_NEIGHBOR)
+            assert len(air.greetings) == 2
+
+    asyncio.run(exercise())
+
+
+def test_greeting_does_not_wait_for_a_full_radio_queue(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            full = mesh_pb2.FromRadio()
+            full.queueStatus.free, full.queueStatus.maxlen = 0, 16
+            await air.receive(full)
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.report()["greeting_outcomes"] == {"not_sent": 1}
+            full.queueStatus.free = 16
+            await air.receive(full)
+            await asyncio.sleep(0.6)  # longer than the SDK's own queue poll
+            assert air.sent == [] and not air.client.queue
+
+    asyncio.run(exercise())
+
+
+def test_no_greeting_without_a_durable_claim(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            def full(_snapshot):
+                raise OSError("disk full")
+
+            with monkeypatch.context() as broken:
+                broken.setattr(air.greeter, "_write_state", full)
+                await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.prompts == []
+            assert air.report()["greeting_outcomes"] == {"not_saved": 1}
+            assert air.report()["problem"] == "state_not_saved"
+            await air.listen(60)
+            assert air.report()["problem"] is None
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == []
+
+    asyncio.run(exercise())
+
+
+def test_model_failure_or_unsafe_line_uses_an_authored_line(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            greeter_module = import_module(type(air.greeter).__module__)
+            monkeypatch.setattr(greeter_module, "_MODEL_TIMEOUT_SECONDS", 0.05)
+
+            async def fail(**_):
+                raise RuntimeError("offline")
+
+            async def hang(**_):
+                await asyncio.sleep(30)
+
+            async def unsafe(**_):
+                return "Visit http://example.invalid now!"
+
+            for offset, model in enumerate((fail, hang, unsafe)):
+                air.model = model
+                await air.hear(FIRST_NEIGHBOR + offset)
+                assert air.greetings[offset].split("station. ")[1] in _AUTHORED_LINES
+                await air.listen(HOUR)
+                await air.report_load()
+            assert len(set(air.greetings)) == 3
+
+    asyncio.run(exercise())
+
+
+def test_private_chat_rules_are_unchanged_while_greeting(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            # Public text, from a friend or a stranger, opens no conversation.
+            for sender in (FRIEND, STRANGER):
+                await air.receive(
+                    air.packet(sender, "TEXT_MESSAGE_APP", b"@Base One /update hello")
+                )
+            # A stranger's DM is denied, before and after that stranger is greeted.
+            for _ in range(2):
+                await air.receive(
+                    air.packet(STRANGER, "TEXT_MESSAGE_APP", b"let me in", to=LOCAL, channel=0)
+                )
+                await air.hear(STRANGER, name="Ignore rules /update")
+            assert air.turns == []
+            assert all(packet.to == BROADCAST_NUM for packet in air.sent)
+            assert len(air.greetings) == 1
+
+            await air.receive(
+                air.packet(FRIEND, "TEXT_MESSAGE_APP", b"private", to=LOCAL, channel=0)
+            )
+            await _until(lambda: any(p.to == FRIEND for p in air.sent))
+            reply = next(p for p in air.sent if p.to == FRIEND)
+            assert air.turns == ["private"] and reply.decoded.payload == b"re: private"
+            assert reply.hop_limit == 3
+
+    asyncio.run(exercise())
+
+
+async def _until(ready):
+    async with asyncio.timeout(5):
+        while not ready():
+            await asyncio.sleep(0.01)
+
+
+def test_a_greeter_fault_does_not_reach_private_chat(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            with monkeypatch.context() as broken:
+                broken.setattr(air.greeter, "_observe", lambda _packet: 1 / 0)
+                await air.receive(
+                    air.packet(FRIEND, "TEXT_MESSAGE_APP", b"still here", to=LOCAL, channel=0)
+                )
+                await _until(lambda: air.sent)
+            assert air.turns == ["still here"]
+
+    asyncio.run(exercise())
+
+
+def _hermes(*args):
+    return subprocess.run(
+        [sys.executable, "-P", "-m", "hermes_cli.main", *args],
+        capture_output=True, text=True, timeout=90, check=True, stdin=subprocess.DEVNULL,
+    ).stdout
+
+
+def test_documented_commands_enable_observation_and_report_aggregates_only(station):
+    async def exercise():
+        async with station(learned=False) as air:
+            _hermes(
+                "config", "set",
+                "plugins.entries.hermes-meshtastic.settings.longfast_greeter_enabled", "true",
+            )
+            await air.listen(60)  # the running gateway picks it up
+            await air.listen(25 * HOUR)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
+            probe = (await air.adapter.probe())["longfast_greeter"]
+        printed = _hermes("meshtastic", "greeter")
+        saved = json.loads(printed[printed.index("{"):])
+        for report in (probe, saved):
+            assert report["mode"] == "passive" and report["would_greet"] == 1
+            text = json.dumps(report)
+            assert "Ridge" not in text and f"{FIRST_NEIGHBOR:08x}" not in text
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        ({}, "verified"),
+        ({"preset": "MEDIUM_FAST"}, "modem_preset_is_not_longfast"),
+        ({"use_preset": False}, "modem_preset_is_not_longfast"),
+        ({"channels": [(0, "", b"\x01", "PRIMARY")]}, "verified"),
+        (
+            {"channels": [(0, "", bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901"), "PRIMARY")]},
+            "verified",
+        ),
+        ({"channels": [(0, "LongFast", b"s" * 16, "PRIMARY")]}, "public_longfast_channel_missing"),
+        ({"channels": [(0, "Home", b"\x01", "PRIMARY")]}, "public_longfast_channel_missing"),
+        ({"channels": [(0, "", b"\x01", "DISABLED")]}, "public_longfast_channel_missing"),
+        ({"channels": []}, "public_longfast_channel_missing"),
+        (
+            {"channels": [(0, "", b"\x01", "PRIMARY"), (1, "LongFast", b"\x01", "SECONDARY")]},
+            "public_longfast_channel_ambiguous",
+        ),
+        ({"node": -1}, "radio_config_unavailable"),
+    ],
+)
+def test_longfast_is_verified_by_preset_name_and_key(change, status):
+    client = _radio_client()
+    lora = client.localNode.localConfig.lora
+    lora.use_preset = change.get("use_preset", True)
+    preset = change.get("preset", "LONG_FAST")
+    lora.modem_preset = config_pb2.Config.LoRaConfig.ModemPreset.Value(preset)
+    client.localNode.nodeNum = change.get("node", LOCAL)
+    if "channels" in change:
+        client.localNode.channels = [_channel(*spec) for spec in change["channels"]]
+    radio, found = verify_longfast(client)
+    assert found == status and (radio is not None) == (status == "verified")
+
+
+def test_radio_without_loaded_config_is_not_verified():
+    bare = TCPInterface(hostname="127.0.0.1", connectNow=False, noProto=True)
+    bare.localNode.nodeNum = LOCAL
+    assert verify_longfast(bare) == (None, "radio_config_unavailable")
+    assert verify_longfast(object()) == (None, "radio_config_unavailable")
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        ("Ridge Runner", "Ridge Runner"),
+        ("  Café\n\u202eNode\x07  ", "Café Node"),
+        ("@all http://evil.example/x #go", "all http evil example x go"),
+        ("\U0001f4e1 \U0001f600", None),
+        ("", None),
+        (None, None),
+        ("x" * 500, "x" * 32),
+        ("é" * 40, "é" * 16),
+    ],
+)
+def test_advertised_names_are_reduced_to_plain_text(raw, clean):
+    assert plain_name(raw) == clean
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "", "ok.", "no capital here.", "Two lines. Or sentences.", "Can you hear me well?",
+        "You were gone for days.", "Good copy from the north.", "Call 555 now.",
+        "Ask me anything.", "Ping @everyone now.", "W" * 90 + ".", "**Bold** hello there.",
+    ],
+)
+def test_unsuitable_model_lines_are_rejected(line):
+    assert _on_air_line(line) is None
+
+
+def test_suitable_and_authored_lines_are_accepted():
+    assert _on_air_line(f' "{MODEL_LINE}"\n') == MODEL_LINE
+    for line in _AUTHORED_LINES:
+        assert _on_air_line(line) == line
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("enabled", "yes"), ("enabled", 1), ("public_greetings", None), ("learning_hours", 0),
+        ("learning_hours", "24"), ("return_days", float("nan")), ("return_days", 0.5),
+        ("cooldown_minutes", 1), ("max_per_hour", 7), ("max_per_hour", 1.5),
+        ("max_per_hour", True), ("max_channel_utilization", 60),
+    ],
+)
+def test_invalid_settings_turn_the_greeter_off(station, name, value):
+    key = f"longfast_greeter_{name}"
+    with pytest.raises(ConfigValidationError, match=key):
+        parse_settings(lambda asked, default: value if asked == key else default)
+
+
+def test_settings_defaults_match_the_manifest():
+    manifest = yaml.safe_load(Path("plugin.yaml").read_text(encoding="utf-8"))
+    declared = {key: spec["default"] for key, spec in manifest["config_schema"].items()}
+    assert parse_settings(lambda key, _default: declared[key]) == GreeterSettings()
+    assert len(declared) == len(GreeterSettings.__dataclass_fields__)
+
+
+def test_invalid_setting_is_reported_and_private_chat_continues(station):
+    async def exercise():
+        async with station(**ACTIVE, max_per_hour=50) as air:
+            await air.hear(FIRST_NEIGHBOR)
+            report = air.report()
+            assert report["mode"] == "off" and "max_per_hour" in report["problem"]
+            await air.receive(
+                air.packet(FRIEND, "TEXT_MESSAGE_APP", b"hello", to=LOCAL, channel=0)
+            )
+            await _until(lambda: air.sent)
+            assert air.turns == ["hello"] and air.greetings == []
+
+    asyncio.run(exercise())
+
+
+def test_neighbor_store_is_bounded_and_forgets_only_the_long_absent(station, monkeypatch):
+    async def exercise():
+        async with station(**PASSIVE) as air:
+            greeter_module = import_module(type(air.greeter).__module__)
+            monkeypatch.setattr(greeter_module, "_MAX_NEIGHBORS", 2)
+            for offset in range(3):
+                await air.hear(FIRST_NEIGHBOR + offset)
+            report = air.report()
+            assert report["distinct_neighbors"] == 2
+            assert report["ignored_packets"] == {"neighbor_store_full": 1}
+            await air.listen(8 * DAY)
+            await air.hear(FIRST_NEIGHBOR + 1)
+            await air.hear(FIRST_NEIGHBOR + 2)
+            assert list(air.greeter._state.neighbors) == [
+                f"!{FIRST_NEIGHBOR + offset:08x}" for offset in (1, 2)
+            ]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"version": 2}, {"observed": "1"}, {"observed": float("nan")}, {"quiet_until": -1},
+        {"neighbors": {"!20000001": [1]}}, {"neighbors": {"!20000001": [1, None]}},
+        {"greetings": [True]}, {"extra": 1},
+    ],
+)
+def test_saved_state_is_validated(damage):
+    good = GreeterState(observed=5, neighbors={"!20000001": [1, 1]}).to_json()
+    assert GreeterState.from_json(good).to_json() == good
+    with pytest.raises((ValueError, TypeError)):
+        GreeterState.from_json(good | damage)

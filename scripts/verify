@@ -10,15 +10,16 @@ if [[ -n $porcelain ]]; then
 fi
 python_version=${1:-3.14}
 # Tested stock releases: latest stable is the default.
-hermes_version=${2:-1.0.8}
+hermes_version=${2:-1.1.2}
 case $hermes_version in
+    1.1.2) hermes_commit=d8778557d325ba4ad5c7da02ec9717c7e7b72e66 ;;
     1.0.8) hermes_commit=a6a705983d77be85fa50121eb5f7768f4f6c321d ;;
     1.0.7) hermes_commit=364f6582025d4c9c85690e1030924699f175b02d ;;
     0.23.6) hermes_commit=a6d60eda2aa6d0bf59189a79647ca8e35600a141 ;;
     *) hermes_commit= ;;
 esac
 if [[ $# -gt 2 || ! $python_version =~ ^3\.(11|12|13|14)$ || -z $hermes_commit ]]; then
-    printf 'Usage: bash scripts/verify [3.11|3.12|3.13|3.14] [1.0.8|1.0.7|0.23.6]\n' >&2
+    printf 'Usage: bash scripts/verify [3.11|3.12|3.13|3.14] [1.1.2|1.0.8|1.0.7|0.23.6]\n' >&2
     exit 2
 fi
 

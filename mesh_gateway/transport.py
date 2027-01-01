@@ -123,6 +123,14 @@ class MeshtasticTransport(abc.ABC):
         """Optional live SDK state beyond the lifetime of the owned client."""
         return client is not None
 
+    def live_link(self) -> tuple[Any, float] | None:
+        """Return the connected client and when its link opened (epoch seconds)."""
+
+        client, opened = self._client, self._last_connect_at
+        if client is None or opened is None or not self.connected:
+            return None
+        return client, opened.timestamp()
+
     def set_inbound_handler(self, handler: InboundHandler | None) -> None:
         """Register the adapter callback used for transport-originated inbound packets."""
 
@@ -331,17 +339,44 @@ class MeshtasticTransport(abc.ABC):
 
         if not await self.ensure_connected() or self._client is None:
             raise SendNotAttempted("transport is not connected")
+        return await self._confirm_submission(
+            self._submit_text, self._client, text, destination_id, channel_index
+        )
+
+    async def send_to_direct_neighbors(
+        self, *, text: str, select_channel: Callable[[Any], int | None]
+    ) -> SendReceipt:
+        """Broadcast one packet that no node relays, on the link that is already up.
+
+        ``select_channel`` names the channel immediately before submission, so a
+        destination that changed while the caller waited is never used. Unlike
+        ``send_text`` this does not reconnect: a late greeting is not worth it.
+        """
+
+        client = self._client
+        if client is None or not self.connected:
+            raise SendNotAttempted("transport is not connected")
+
+        def submit() -> Any:
+            if client is not self._client or not self.connected:
+                raise SendNotAttempted("link closed before submission")
+            channel_index = select_channel(client)
+            if channel_index is None:
+                raise SendNotAttempted("destination is no longer available")
+            return self._send_neighbors_client(client, text, channel_index)
+
+        return await self._confirm_submission(submit)
+
+    def _send_neighbors_client(self, client: Any, text: str, channel_index: int) -> Any:
+        del client, text, channel_index
+        raise SendNotAttempted(f"{self.transport_name} transport cannot send to neighbors only")
+
+    async def _confirm_submission(self, submit: Callable[..., Any], *args: Any) -> SendReceipt:
+        """Run one blocking submission and say what is known about its outcome."""
 
         try:
             raw = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._submit_text,
-                    self._client,
-                    text,
-                    destination_id,
-                    channel_index,
-                ),
-                timeout=self._send_timeout_seconds,
+                asyncio.to_thread(submit, *args), timeout=self._send_timeout_seconds
             )
         # An HTTP connect timeout means the only request (redirects are never
         # followed) did not open a connection, so nothing was submitted.
@@ -521,6 +556,23 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
         destination = destination_id if destination_id is not None else "^all"
         channel = channel_index if channel_index is not None else 0
         return send_text(text, destinationId=destination, channelIndex=channel)
+
+    def _send_neighbors_client(self, client: Any, text: str, channel_index: int) -> Any:
+        mesh_pb2 = importlib.import_module("meshtastic.protobuf.mesh_pb2")
+        portnums_pb2 = importlib.import_module("meshtastic.protobuf.portnums_pb2")
+        # With a full radio queue the SDK would block and transmit whenever space
+        # appears, long after this submission was given up as uncertain.
+        status = client.queueStatus
+        if status is not None and status.free <= 0:
+            raise SendNotAttempted("the radio's transmit queue is full")
+        return client.sendData(
+            text.encode("utf-8"),
+            destinationId="^all",
+            portNum=portnums_pb2.PortNum.TEXT_MESSAGE_APP,
+            channelIndex=channel_index,
+            hopLimit=0,
+            priority=mesh_pb2.MeshPacket.Priority.BACKGROUND,
+        )
 
     def _subscribe_inbound(self, client: Any) -> None:
         if self._pubsub_callback is not None or self._inbound_handler is None:
