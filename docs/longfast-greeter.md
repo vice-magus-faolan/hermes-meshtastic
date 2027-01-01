@@ -57,13 +57,23 @@ Both switches must be on. Neighbors already learned or counted in passive mode a
 
 An invalid value turns the whole greeter off and is named in `problem`. Private messaging continues.
 
-A greeting looks like this:
+A new neighbor is welcomed to the neighborhood or area. This is the only greeting that introduces the station and says it is automated:
 
 ```text
-Ridge Runner, welcome to LongFast. Base One here, an automated station. Solid copy on this end.
+Ridge Runner, welcome to the neighborhood. Base One here, your automated local ears. Take it easy out there.
 ```
 
-The station name is the adapter's `node_name`, or `Hermes`. Only the last sentence comes from the profile's configured model, in a single request without tools, history or memory. The request contains nothing about the neighbor. If the model fails, is slow, or returns anything but one plain sentence, an authored sentence is used. The advertised name is reduced to letters, digits, spaces and `-_'`, and added locally. It is a label, never an identity.
+A returning neighbor gets no second introduction, and nothing about how long it was silent:
+
+```text
+Ridge Runner, good to hear you on this stretch of the mesh again. We'll leave the porch light on.
+```
+
+The station name is the adapter's `node_name`, or `Hermes`. The advertised name is reduced to letters, digits, spaces and `-_'`, and added locally. It is a label, never an identity.
+
+The opening is picked from a few authored ones. The closing sentence comes from the profile's configured model, in a single request without tools, history or memory. The request contains nothing about the neighbor, not even whether it is new. An authored sentence is used instead if the model fails, is slow, repeats its last sentence, or returns anything but one plain sentence. The same happens if that sentence uses words that would greet twice, introduce the station, or make claims about reception, places, travel, time or weather. This is a word filter, not a judgment of meaning. If the closing sentence does not fit the packet, the opening is sent alone.
+
+Openings and closing sentences vary separately: neither is used twice in a row while the gateway process runs. Either may come back later.
 
 ## Who counts as a neighbor
 

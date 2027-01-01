@@ -9,6 +9,7 @@ replaced at Hermes' own request function. Only clocks are simulated.
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from meshtastic.tcp_interface import TCPInterface
 from mesh_gateway.config_schema import ConfigValidationError
 from mesh_gateway.greeter import (
     _AUTHORED_LINES,
+    _OPENINGS,
     GreeterSettings,
     GreeterState,
     _on_air_line,
@@ -47,7 +49,7 @@ FIRST_NEIGHBOR = 0x20000001
 LONGFAST, PRIVATE = 2, 0  # the public channel is deliberately not index 0
 HOUR, DAY = 3600.0, 86400.0
 HOME = Path(os.environ["HERMES_HOME"])
-MODEL_LINE = "Solid copy on this end."
+MODEL_LINE = "Keep the kettle warm."
 Port = portnums_pb2.PortNum
 
 
@@ -289,9 +291,10 @@ def test_ships_off_and_leaves_no_trace(station):
     asyncio.run(exercise())
 
 
-def test_passive_learns_counts_and_never_transmits_then_active_greets(station):
+def test_passive_learns_counts_and_never_transmits_then_active_greets(station, monkeypatch):
     async def exercise():
         async with station(learned=False, **PASSIVE) as air:
+            _choose(monkeypatch, air, _first)
             # The neighborhood that was already there is learned in silence.
             for offset in range(3):
                 await air.hear(FIRST_NEIGHBOR + offset, name=f"Regular {offset}")
@@ -323,8 +326,8 @@ def test_passive_learns_counts_and_never_transmits_then_active_greets(station):
             assert packet.decoded.portnum == Port.TEXT_MESSAGE_APP
             assert packet.hop_limit == 0 and not packet.want_ack
             assert air.greetings == [
-                "Ridge Runner, welcome to LongFast. Base One here, an automated station. "
-                + MODEL_LINE
+                "Ridge Runner, welcome to the neighborhood. "
+                "Base One here, your automated local ears. " + MODEL_LINE
             ]
             # The model request is one fixed prompt: no peer, tools or history.
             (request,) = air.prompts
@@ -343,9 +346,10 @@ def test_passive_learns_counts_and_never_transmits_then_active_greets(station):
     asyncio.run(exercise())
 
 
-def test_return_is_measured_from_last_hearing_not_last_greeting(station):
+def test_return_is_measured_from_last_hearing_not_last_greeting(station, monkeypatch):
     async def exercise():
         async with station(**ACTIVE) as air:
+            _choose(monkeypatch, air, _first)
             await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
             # Heard daily for ten days: long after the greeting, never absent.
             for _ in range(10):
@@ -360,11 +364,12 @@ def test_return_is_measured_from_last_hearing_not_last_greeting(station):
             await air.report_load()
             await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
             await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
-            assert len(air.greetings) == 2
-            assert air.greetings[1].startswith("Ridge Runner, good to hear you again. Base One")
-            # A model that repeats itself is replaced, and no absence is disclosed.
-            assert air.greetings[1].split("station. ")[1] in _AUTHORED_LINES
-            assert not any(ch.isdigit() for ch in air.greetings[1])
+            # No second introduction, no word of the absence, and another closing
+            # line because the model repeated itself.
+            assert air.greetings[1:] == [
+                "Ridge Runner, good to hear you on this stretch of the mesh again. "
+                + _AUTHORED_LINES[0]
+            ]
             assert air.report()["returning_neighbors"] == 1
 
     asyncio.run(exercise())
@@ -427,7 +432,7 @@ def test_cache_other_interfaces_own_packets_and_undecoded_packets_are_not_eviden
             assert report["ignored_packets"] == {"undecoded": 1}
             # The cached name may label a neighbor once it is really heard.
             await air.receive(air.packet())
-            assert air.greetings[0].startswith("Cached, welcome")
+            assert len(air.greetings) == 1 and "Cached" in air.greetings[0]
 
     asyncio.run(exercise())
 
@@ -452,7 +457,7 @@ def test_unnamed_neighbor_waits_for_its_name_and_is_greeted_once(station):
             assert air.sent == [] and air.report()["new_neighbors"] == 1
             await air.hear(FIRST_NEIGHBOR, name="Late Name")
             await air.hear(FIRST_NEIGHBOR, name="Late Name")
-            assert len(air.greetings) == 1 and air.greetings[0].startswith("Late Name,")
+            assert len(air.greetings) == 1 and "Late Name" in air.greetings[0]
 
             await air.receive(air.packet(FIRST_NEIGHBOR + 1))
             await air.listen(HOUR)
@@ -776,30 +781,152 @@ def test_no_greeting_without_a_durable_claim(station, monkeypatch):
     asyncio.run(exercise())
 
 
-def test_model_failure_or_unsafe_line_uses_an_authored_line(station, monkeypatch):
+def _choose(monkeypatch, air, choice):
+    """Replace the greeter's random draw, so no result here depends on luck."""
+
+    greeter_module = import_module(type(air.greeter).__module__)
+    monkeypatch.setattr(greeter_module, "random", SimpleNamespace(choice=choice))
+
+
+def _first(options):
+    """The least varied draw: only the exclusion of the last one prevents a repeat."""
+
+    return options[0]
+
+
+def _opening(kind, index, name):
+    return _OPENINGS[kind][index].format(name=name, station="Base One")
+
+
+async def _offline(**_):
+    raise RuntimeError("offline")
+
+
+async def _next_hour(air):
+    await air.listen(HOUR)
+    await air.report_load()
+
+
+def test_neither_part_repeats_when_the_model_fails_or_misbehaves(station, monkeypatch):
     async def exercise():
         async with station(**ACTIVE) as air:
             greeter_module = import_module(type(air.greeter).__module__)
             monkeypatch.setattr(greeter_module, "_MODEL_TIMEOUT_SECONDS", 0.05)
-
-            async def fail(**_):
-                raise RuntimeError("offline")
+            _choose(monkeypatch, air, _first)
 
             async def hang(**_):
                 await asyncio.sleep(30)
 
-            async def unsafe(**_):
-                return "Visit http://example.invalid now!"
+            def says(line):
+                async def model(**_):
+                    return line
+                return model
 
-            for offset, model in enumerate((fail, hang, unsafe)):
+            first, second = _AUTHORED_LINES[:2]
+            # Every neighbor shares one name, and the exact text is expected, so a
+            # change in one part cannot hide a repeat in the other.
+            for offset, (model, closing) in enumerate([
+                (_offline, first),
+                (hang, second),
+                (says("Visit http://example.invalid now!"), first),
+                (says("Welcome to the neighborhood, friend."), second),
+                (says(MODEL_LINE), MODEL_LINE),
+                (says(MODEL_LINE.replace(".", "!")), first),
+                (says(first.replace(".", "!")), second),
+                (says(MODEL_LINE), MODEL_LINE),
+                (says(first.replace(".", "!")), first.replace(".", "!")),
+                (_offline, second),
+            ]):
                 air.model = model
-                await air.hear(FIRST_NEIGHBOR + offset)
-                assert air.greetings[offset].split("station. ")[1] in _AUTHORED_LINES
-                await air.listen(HOUR)
-                await air.report_load()
-            assert len(set(air.greetings)) == 3
+                await air.hear(FIRST_NEIGHBOR + offset, name="Trail Node")
+                opening = _opening("new", offset % 2, "Trail Node")
+                assert air.greetings[offset:] == [f"{opening} {closing}"]
+                await _next_hour(air)
 
     asyncio.run(exercise())
+
+
+def test_only_greetings_that_went_out_count_as_the_last_one(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            _choose(monkeypatch, air, _first)
+            air.model = _offline
+            await air.hear(FIRST_NEIGHBOR)
+            await _next_hour(air)
+
+            async def outlast_the_load_report(**_):
+                air.pass_time(11 * 60)
+                raise RuntimeError("offline")
+
+            air.model = outlast_the_load_report
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert air.report()["greeting_outcomes"] == {
+                "submitted": 1, "withdrawn_channel_load": 1,
+            }
+            await _next_hour(air)
+            air.model = _offline
+            await air.hear(FIRST_NEIGHBOR + 2)
+            assert air.greetings == [
+                f"{_opening('new', index, 'Trail Node')} {_AUTHORED_LINES[index]}"
+                for index in (0, 1)
+            ]
+
+    asyncio.run(exercise())
+
+
+def test_every_opening_is_local_and_only_the_first_introduces_the_station(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            air.model = _offline
+            rounds = range(len(_AUTHORED_LINES))
+            assert all(len(openings) == len(rounds) for openings in _OPENINGS.values())
+            expected = []
+            for kind in ("new", "returning"):
+                for index in rounds:
+                    wanted = (_OPENINGS[kind][index], _AUTHORED_LINES[index])
+                    _choose(
+                        monkeypatch, air,
+                        lambda options, wanted=wanted: next(o for o in options if o in wanted),
+                    )
+                    # Untrusted text in the name is reduced, and never reaches the model.
+                    await air.hear(FIRST_NEIGHBOR + index, name="Ridge {station} @Runner")
+                    opening = _opening(kind, index, "Ridge station Runner")
+                    expected.append(f"{opening} {_AUTHORED_LINES[index]}")
+                    await _next_hour(air)
+                await air.listen(8 * DAY)
+                await air.report_load()
+            assert air.greetings == expected
+
+            new, returning = expected[:len(rounds)], expected[len(rounds):]
+            for text in new:
+                assert re.search(r"welcome to (the|our little) (neighborhood|area)\b", text, re.I)
+                assert text.count("Base One") == text.count("automated") == 1
+            for text in returning:
+                assert not re.search(r"Base One|automat|welcome|back|away|since|ago", text, re.I)
+            assert all(
+                packet.hop_limit == 0 and len(packet.decoded.payload) <= 180 for packet in air.sent
+            )
+            # The model is asked the same thing for everyone.
+            assert len(air.prompts) == len(expected)
+            (asked,) = {json.dumps(request["messages"]) for request in air.prompts}
+            assert not re.search(r"Ridge|Base One|returning", asked)
+
+    asyncio.run(exercise())
+
+
+def test_any_authored_greeting_reads_well_and_fits_one_packet():
+    longest = "W" * 32  # the limit for a neighbor's or station's name
+    for openings in _OPENINGS.values():
+        for opening in openings:
+            assert not re.search(r"long ?fast|channel|signal|copy|\d", opening, re.I)
+            for line in _AUTHORED_LINES:
+                text = f"{opening.format(name=longest, station=longest)} {line}"
+                assert len(text.encode("utf-8")) <= 180, text
+                # Apart from "your", longer words are ones a listener would notice twice.
+                repeated = set(re.findall(r"\w{4,}", opening.lower())) & set(
+                    re.findall(r"\w{4,}", line.lower())
+                )
+                assert repeated <= {"your"}, text
 
 
 def test_private_chat_rules_are_unchanged_while_greeting(station):
@@ -945,6 +1072,11 @@ def test_advertised_names_are_reduced_to_plain_text(raw, clean):
         "", "ok.", "no capital here.", "Two lines. Or sentences.", "Can you hear me well?",
         "You were gone for days.", "Good copy from the north.", "Call 555 now.",
         "Ask me anything.", "Ping @everyone now.", "W" * 90 + ".", "**Bold** hello there.",
+        # Greets twice, introduces the station, or claims what nobody observed.
+        "Welcome to the neighborhood.", "Good to have you around.", "Happy days, neighbor.",
+        "Your automated station signs off.", "Enjoy the LongFast channel.", "Long Fast and happy.",
+        "Solid copy on this end.", "You are loud and proud.", "Safe travels out there.",
+        "Enjoy the fine weather.", "Have a lovely evening.",
     ],
 )
 def test_unsuitable_model_lines_are_rejected(line):

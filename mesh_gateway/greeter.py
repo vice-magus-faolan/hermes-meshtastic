@@ -58,31 +58,56 @@ _MODEL_MAX_TOKENS = 200
 _MAX_GREETING_BYTES = 180
 _DEFAULT_STATION = "Hermes"
 # The neighbor's name is added here, locally. The model never sees it, nor
-# whether the neighbor is new or returning.
+# whether the neighbor is new or returning. Only a first greeting introduces the
+# station and says it is automated. Even with the longest names, every opening
+# fits one packet together with any authored line below.
 _OPENINGS = {
-    "new": "{name}, welcome to LongFast. {station} here, an automated station.",
-    "returning": "{name}, good to hear you again. {station} here, an automated station.",
+    "new": (
+        "{name}, welcome to the neighborhood. {station} here, your automated local ears.",
+        "Hey {name}, welcome to the area. {station} here, the automated neighbor with an antenna.",
+        "Welcome to the neighborhood, {name}. I'm {station}, your automated radio lookout.",
+        "{name}, pull up a chair and welcome to the area. This is {station}, an automated radio.",
+        "Howdy {name}, welcome to our little neighborhood. {station} here, automated and all ears.",
+    ),
+    "returning": (
+        "{name}, good to hear you on this stretch of the mesh again.",
+        "Well, look who's on the air. Good to hear you again, {name}.",
+        "Hey {name}, always nice to have a good neighbor on the air again.",
+        "The neighborhood sounds better with you in it, {name}.",
+        "That's a familiar call. Good to have you on the local airwaves again, {name}.",
+    ),
 }
 _PROMPT = (
     "You are the friendly operator of an unattended radio station on a public mesh. "
-    "Write the closing line of a short on-air greeting, in a warm, concise radio operator voice. "
+    "A neighbor has just been greeted by name. Write only the short parting wish that follows, "
+    "warm, plainspoken and lightly playful, like a local radio operator. "
     "One plain sentence of at most ten words, using only letters and basic punctuation. "
-    "Do not mention names, call signs, numbers, places or times. Do not ask a question, "
+    "Do not greet or welcome again. Do not mention names, call signs, numbers, places, travel, "
+    "times, weather, signals, reception, channels or yourself. Do not ask a question, "
     "offer help or invite a reply. Return only the line."
 )
 _AUTHORED_LINES = (
-    "Copying you direct and clear.",
-    "Good signal on this end.",
-    "Glad to have you on frequency.",
-    "Clear skies and good copy.",
-    "Happy meshing.",
+    "We'll leave the porch light on.",
+    "May your batteries stay full.",
+    "Stay curious and keep tinkering.",
+    "Take it easy out there.",
+    "Happy packets all around.",
 )
 _LINE = re.compile(r"[A-Z][A-Za-z ,'-]{7,78}[.!]")
+# A closing line must also not greet twice, introduce the station, or claim
+# something about reception, travel or weather that nobody observed.
 _UNWANTED = re.compile(
     r"\b(?:second|minute|hour|day|night|week|month|year|mile|kilomet(?:er|re)|block|street|town|"
     r"cit(?:y|ie)|count(?:y|ie)|location|position)s?\b"
     r"|\b(?:ago|away|since|north|south|east|west|nearby|reply|respond|answer|ask|help|call me|"
-    r"message me|password|click|visit)\b",
+    r"message me|password|click|visit)\b"
+    r"|\b(?:welcome|hello|hi|hey|howdy|greetings|glad|(?:good|nice|great) to|meet|new|again|back|"
+    r"area|local|neighbou?r\w*|familiar)\b"
+    r"|\b(?:automat\w*|unattended|stations?|bots?|robots?|machines?|computers?|ai)\b"
+    r"|\b(?:long[ -]?fast|presets?|channels?|frequency|hear\w*|cop(?:y|ies|ied|ying)|signals?|"
+    r"loud|clear|strong|recei\w*|reception|reading|range)\b"
+    r"|\b(?:travel\w*|trips?|journeys?|roads?|trails?|arriv\w*|return\w*|weather|morning|"
+    r"afternoon|evening|today|tonight)\b",
     re.IGNORECASE,
 )
 
@@ -214,6 +239,8 @@ class LongFastGreeter:
         self._recent: OrderedDict[tuple[int, int], None] = OrderedDict()
         # Node ID -> (kind, observed deadline) while no advertised name is known.
         self._unnamed: dict[str, tuple[str, float]] = {}
+        # What last went on the air. Each part is kept from repeating on its own.
+        self._last_opening = ""
         self._last_line = ""
 
     # Lifecycle -----------------------------------------------------------------
@@ -553,17 +580,22 @@ class LongFastGreeter:
         # later point costs a greeting instead of repeating one.
         outcome = "not_saved"
         if await self._save():
-            text = self._fit(kind, name, await self._write_line())
+            template = _another(_OPENINGS[kind], self._last_opening)
+            line = await self._write_line()
+            text = self._fit(template.format(name=name, station=self._station), line)
             outcome = await self._withdrawal(radio, transport) or "unconfirmed"
             if outcome == "unconfirmed":
                 outcome = await self._submit(text, radio, transport)
+            if outcome in ("submitted", "unconfirmed"):
+                self._last_opening = template
+                if text.endswith(line):
+                    self._last_line = line
         if self._state is not None:
             _count(self._state.outcomes, outcome)
             self._save_due = True
         logger.info("LongFast greeting for a %s neighbor: %s", kind, outcome)
 
-    def _fit(self, kind: str, name: str, line: str) -> str:
-        opening = _OPENINGS[kind].format(name=name, station=self._station)
+    def _fit(self, opening: str, line: str) -> str:
         text = f"{opening} {line}"
         return text if len(text.encode("utf-8")) <= self._max_bytes else opening
 
@@ -608,9 +640,8 @@ class LongFastGreeter:
             line = _on_air_line(await self._complete())
         except Exception as exc:
             logger.warning("LongFast greeting model unavailable (%s)", type(exc).__name__)
-        if line is None or line == self._last_line:
-            line = random.choice([known for known in _AUTHORED_LINES if known != self._last_line])
-        self._last_line = line
+        if line is None or _words(line) == _words(self._last_line):
+            line = _another(_AUTHORED_LINES, self._last_line)
         return line
 
     async def _complete(self) -> str:
@@ -647,6 +678,18 @@ class LongFastGreeter:
         except Exception:
             problem = problem or "state_unreadable"
         return build_report(settings, state, problem)
+
+
+def _words(text: str) -> list[str]:
+    """Reduce text to its wording, so new punctuation does not hide a repeat."""
+
+    return re.findall(r"[a-z']+", text.lower())
+
+
+def _another(options: tuple[str, ...], last: str) -> str:
+    """Pick any option except the one that was on the air last."""
+
+    return random.choice([option for option in options if _words(option) != _words(last)])
 
 
 def _on_air_line(text: Any) -> str | None:
