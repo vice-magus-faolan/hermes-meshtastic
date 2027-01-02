@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import logging
 import random
 import re
+import threading
 import time
 from typing import Any, Callable, Mapping
 
@@ -232,6 +233,11 @@ class LongFastGreeter:
         self._save_lock = asyncio.Lock()
         self._save_due = False
         self._saved_at = 0.0
+        # A cancelled save leaves its thread running. Copies of the state are
+        # numbered, so that such a thread cannot replace a newer one.
+        self._write_lock = threading.Lock()
+        self._copies_taken = 0
+        self._copy_stored = 0
         # Monotonic time of the last check that found us listening, if we still are.
         self._listening_at: float | None = None
         # The connection in use. What the radio reported on another one is void.
@@ -311,6 +317,9 @@ class LongFastGreeter:
         state = self._state
         if state is None:
             return
+        if self._quiet_seconds(state, self._settings) > 0:
+            # A longer learning period has begun. Whoever still waits is learned silently.
+            self._unnamed.clear()
         for node, (_, deadline) in list(self._unnamed.items()):
             if state.observed >= deadline:
                 del self._unnamed[node]
@@ -357,15 +366,16 @@ class LongFastGreeter:
             return GreeterState.from_json(self._ctx.state.get(_STATE_KEY))
 
     async def _save(self) -> bool:
-        """Write the newest state; the lock keeps an older copy from landing last."""
+        """Write the newest state and say whether it is stored."""
 
         async with self._save_lock:
             if self._state is None:
                 return False
             snapshot = self._state.to_json()
+            self._copies_taken += 1
             self._save_due = False
             try:
-                await asyncio.to_thread(self._write_state, snapshot)
+                await asyncio.to_thread(self._write_state, snapshot, self._copies_taken)
             except Exception as exc:
                 self._save_due = True
                 self._state_problem = "state_not_saved"
@@ -375,11 +385,15 @@ class LongFastGreeter:
             self._saved_at = time.monotonic()
             return True
 
-    def _write_state(self, snapshot: dict[str, Any]) -> None:
+    def _write_state(self, snapshot: dict[str, Any], number: int) -> None:
         from agent.runtime_scope import bind_profile_scope
 
-        with bind_profile_scope(self._home, hydrate_secrets=False):
-            self._ctx.state.set(_STATE_KEY, snapshot)
+        with self._write_lock:
+            if number < self._copy_stored:
+                return  # only a cancelled save can come this late
+            with bind_profile_scope(self._home, hydrate_secrets=False):
+                self._ctx.state.set(_STATE_KEY, snapshot)
+            self._copy_stored = number
 
     # Observation ---------------------------------------------------------------
 
@@ -459,10 +473,11 @@ class LongFastGreeter:
             self._save_due = True
         return radio, client, connected_at
 
-    def _quiet_seconds(self, state: GreeterState) -> float:
+    @staticmethod
+    def _quiet_seconds(state: GreeterState, settings: GreeterSettings) -> float:
         """Listening time left before anyone can count as new or returning."""
 
-        learning = self._settings.learning_hours * 3600
+        learning = settings.learning_hours * 3600
         return max(0.0, max(learning, state.quiet_until) - state.observed)
 
     def _note_load(self, packet: Mapping[str, Any], *, now: float, connected_at: float) -> None:
@@ -533,7 +548,7 @@ class LongFastGreeter:
     ) -> tuple[str, float] | None:
         """Say how a neighbor just heard would be greeted, and until when it may give a name."""
 
-        if self._quiet_seconds(state) > 0:
+        if self._quiet_seconds(state, self._settings) > 0:
             return None
         if previous is None:
             kind = "new"
@@ -604,6 +619,7 @@ class LongFastGreeter:
             template = _another(_OPENINGS[kind], self._last_opening)
             line = await self._write_line()
             text = self._fit(template.format(name=name, station=self._station), line)
+            self._advance()  # notice an interruption during the model wait
             outcome = await self._submit(text, radio, transport, link)
             if outcome in ("submitted", "unconfirmed"):
                 self._last_opening = template
@@ -640,6 +656,9 @@ class LongFastGreeter:
             or verify_longfast(live[0])[0] != radio
         ):
             return "withdrawn_destination"
+        state = self._state
+        if state is None or self._quiet_seconds(state, settings) > 0:
+            return "withdrawn_learning"
         return "withdrawn_channel_load" if self._load_problem(settings) else None
 
     async def _submit(
