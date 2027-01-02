@@ -632,6 +632,32 @@ def test_nameless_packets_do_not_extend_the_wait_for_a_name(station, minutes, gr
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize(
+    ("learning_hours", "greeted"),
+    [((1,), True), ((2,), True), ((24,), False), ((24, 1), False)],
+)
+def test_longer_learning_ends_the_wait_for_a_name(station, learning_hours, greeted):
+    async def exercise():
+        async with station(learned=False, **ACTIVE, learning_hours=1) as air:
+            await air.listen(2 * HOUR)
+            await air.report_load()
+            await air.receive(air.packet(FIRST_NEIGHBOR))
+            assert air.report()["new_neighbors"] == 1
+            for hours in learning_hours:
+                configure(**ACTIVE, learning_hours=hours)
+                await air.listen(60)
+            await air.hear(FIRST_NEIGHBOR, name="Late Name")
+            assert air.report()["would_greet"] == len(air.prompts) == len(air.sent) == greeted
+
+            # Learning that ends later owes this neighbor nothing.
+            configure(**ACTIVE, learning_hours=1)
+            await _next_hour(air)
+            await air.hear(FIRST_NEIGHBOR, name="Late Name")
+            assert air.report()["would_greet"] == len(air.sent) == greeted
+
+    asyncio.run(exercise())
+
+
 def test_channel_load_must_be_known_fresh_and_low(station):
     async def exercise():
         async with station(**ACTIVE) as air:
@@ -845,6 +871,9 @@ def _disable_plugin(air):
         (_change_preset, "withdrawn_destination"),
         (lambda air: air.client.isConnected.clear(), "withdrawn_destination"),
         (lambda air: air.pass_time(11 * 60), "withdrawn_channel_load"),
+        (lambda air: configure(**ACTIVE, learning_hours=48), "withdrawn_learning"),
+        # A day went by on the clock without our listening, as in a suspended host.
+        (lambda air: setattr(air, "wall", air.wall + DAY), "withdrawn_learning"),
     ],
 )
 def test_everything_is_checked_again_after_the_model_wait(station, change, outcome):
@@ -883,10 +912,22 @@ async def _drop_socket(air):
     air.client.socket = None  # as it is while the SDK reconnects
 
 
+async def _extend_learning(air):
+    del air
+    configure(**ACTIVE, learning_hours=48)
+
+
+async def _interrupt_listening(air):
+    air.wall += HOUR
+    await air.greeter._refresh()
+
+
 @pytest.mark.parametrize(
     ("change", "outcome"),
     [
         (_make_passive, "withdrawn_disabled"),
+        (_extend_learning, "withdrawn_learning"),
+        (_interrupt_listening, "withdrawn_learning"),
         (_make_channel_busy, "withdrawn_channel_load"),
         (_outlast_load_report, "withdrawn_channel_load"),
         (_move_longfast, "withdrawn_destination"),
@@ -933,10 +974,15 @@ def test_stopped_greeter_writes_nothing_even_if_the_link_stays_up(station):
     asyncio.run(exercise())
 
 
-def test_reconnected_link_must_report_load_and_queue_again(station):
+@pytest.mark.parametrize("early_report", [False, True])
+def test_reconnected_link_must_report_load_and_queue_again(station, early_report):
     async def exercise():
         async with station(**ACTIVE) as air:
             await air.reconnect()
+            if early_report:
+                # It came before the plugin noticed the new connection, so it could as
+                # well be the last word of the old one. It does not count.
+                await air.receive(_queue_status(16))
             await air.hear(FIRST_NEIGHBOR)
             assert air.report()["suppressed"] == {"channel_load_unknown": 1}
             await air.report_load()
@@ -1205,11 +1251,11 @@ def test_untested_sdk_release_sends_no_greeting(station, monkeypatch):
 def test_no_greeting_without_a_durable_claim(station, monkeypatch):
     async def exercise():
         async with station(**ACTIVE) as air:
-            def full(_snapshot):
+            def full(_key, _value):
                 raise OSError("disk full")
 
             with monkeypatch.context() as broken:
-                broken.setattr(air.greeter, "_write_state", full)
+                broken.setattr(air.greeter._ctx.state, "set", full)
                 await air.hear(FIRST_NEIGHBOR)
             assert air.sent == [] and air.prompts == []
             assert air.report()["greeting_outcomes"] == {"not_saved": 1}
@@ -1218,6 +1264,54 @@ def test_no_greeting_without_a_durable_claim(station, monkeypatch):
             assert air.report()["problem"] is None
             await air.hear(FIRST_NEIGHBOR)
             assert air.sent == []
+
+    asyncio.run(exercise())
+
+
+def _hold_first_call(monkeypatch, owner, name):
+    """Stop the first call of a method before it does anything; later calls pass."""
+
+    method = getattr(owner, name)
+    reached, release, finished = (threading.Event() for _ in range(3))
+
+    def held(*args):
+        if reached.is_set():
+            return method(*args)
+        reached.set()
+        try:
+            assert release.wait(5)
+            return method(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(owner, name, held)
+    return reached, release, finished
+
+
+@pytest.mark.parametrize("stage", ["worker started", "storage reached"])
+def test_older_save_never_replaces_what_shutdown_saved(station, monkeypatch, stage):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            greeter = air.greeter
+            owner, name = {
+                "worker started": (greeter, "_write_state"),
+                "storage reached": (greeter._ctx.state, "set"),
+            }[stage]
+            reached, release, finished = _hold_first_call(monkeypatch, owner, name)
+            await air.deliver(air.named(FIRST_NEIGHBOR))
+            assert await asyncio.to_thread(reached.wait, 5)
+            # Heard after the older copy was taken, so only shutdown can save it.
+            await air.deliver(air.packet(FIRST_NEIGHBOR + 1))
+            stopping = asyncio.create_task(greeter.stop())
+            # Shutdown either finishes first or waits for the older save. Allow both.
+            await asyncio.wait({stopping}, timeout=0.5)
+            release.set()
+            await asyncio.wait_for(stopping, 5)
+            assert await asyncio.to_thread(finished.wait, 5)
+            assert list(air.saved()["longfast_greeter"]["neighbors"]) == [
+                f"!{FIRST_NEIGHBOR + offset:08x}" for offset in (0, 1)
+            ]
+            assert air.sent == [] and air.prompts == []
 
     asyncio.run(exercise())
 
