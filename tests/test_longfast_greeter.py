@@ -1492,7 +1492,7 @@ def test_serial_link_refuses_greetings():
         with pytest.raises(SendNotAttempted, match="serial transport cannot send greetings"):
             await transport.send_to_direct_neighbors(
                 text="hello", channel_index=0, link=transport.physical_link(),
-                still_wanted=lambda: True,
+                still_wanted=lambda: True, still_recent=lambda: True,
             )
         await transport.disconnect()
 

@@ -103,12 +103,17 @@ def _path_problem(packet: Mapping[str, Any]) -> str | None:
         return "hops_unknown"
     if hop_limit != hop_start:
         return "relayed"
-    # Some relays repeat a packet without spending a hop, but they sign it with
-    # the last byte of their own node number (0xFF stands in for a zero byte).
+    # Some relays repeat a packet without spending a hop, but they sign it.
     relay = packet.get("relayNode")
-    if relay is not None and relay != ((packet["from"] & 0xFF) or 0xFF):
+    if relay is not None and relay != _relay_signature(packet["from"]):
         return "relayed"
     return "stale" if "delayed" in packet else None
+
+
+def _relay_signature(node_num: int) -> int:
+    """The last byte of a node number, as firmware writes it; 0xFF stands in for zero."""
+
+    return (node_num & 0xFF) or 0xFF
 
 
 def receive_time_problem(
@@ -122,6 +127,52 @@ def receive_time_problem(
     if received < int(connected_at) or abs(now - received) > MAX_PACKET_AGE_SECONDS:
         return "stale"
     return None
+
+
+@dataclass(frozen=True)
+class Received:
+    """When the radio received a packet, on both of this host's clocks.
+
+    Only the wall clock notices that the host was suspended, and only the monotonic
+    clock is immune to being set, so an age must be within its limit on both.
+    """
+
+    wall: float
+    tick: float
+
+    @classmethod
+    def date(cls, packet: Mapping[str, Any], *, now: float, tick: float) -> Received:
+        """Date a packet whose receive time is known, counting its age so far.
+
+        A receive time ahead of our clock counts as now, so it buys no extra time.
+        """
+
+        age = max(0.0, now - packet["rxTime"])
+        return cls(wall=now - age, tick=tick - age)
+
+    def within(self, seconds: float, *, now: float, tick: float) -> bool:
+        """Say whether at most ``seconds`` have passed. A clock that ran back does not count."""
+
+        return 0 <= now - self.wall <= seconds and 0 <= tick - self.tick <= seconds
+
+
+def was_received(packet: Mapping[str, Any]) -> bool:
+    """Say whether anything shows that a packet came to the radio, not from it.
+
+    The radio hands its own reports straight to the client, without a signal report
+    or a transport. A copy of one it also broadcast shows full hops and, as relay,
+    the radio itself. The reverse is no proof: node numbers are not authenticated.
+    """
+
+    return (
+        packet.get("rxRssi", 0) != 0
+        or packet.get("rxSnr", 0) != 0
+        or bool(packet.get("viaMqtt"))
+        or packet.get("transportMechanism", "TRANSPORT_INTERNAL") != "TRANSPORT_INTERNAL"
+        or packet.get("relayNode", 0) not in (0, _relay_signature(packet["from"]))
+        or packet.get("hopStart", 0) not in (0, packet.get("hopLimit", 0))
+        or "delayed" in packet
+    )
 
 
 def channel_load(packet: Mapping[str, Any]) -> tuple[float, float | None] | None:
