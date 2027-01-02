@@ -46,6 +46,7 @@ from mesh_gateway.greeter import (
     parse_settings,
 )
 from mesh_gateway.longfast import plain_name, verify_longfast
+from mesh_gateway.transport import SendNotAttempted, SerialMeshtasticTransport
 
 LOCAL, FRIEND, STRANGER = 0x12345670, 0x12345671, 0x12345672
 FIRST_NEIGHBOR = 0x20000001
@@ -1169,6 +1170,23 @@ def test_partial_write_ends_the_connection_and_is_never_completed(station):
             await air.receive(air.direct_message(b"ping"))
             await _until(lambda: air.replies)
             assert air.replies == ["re: ping"] and air.greetings == []
+
+    asyncio.run(exercise())
+
+
+def test_serial_link_refuses_greetings():
+    async def exercise():
+        client = SimpleNamespace(close=lambda: None)
+        transport = SerialMeshtasticTransport(
+            "/dev/null", client_factory=lambda _path: client, keepalive_enabled=False
+        )
+        assert await transport.connect()
+        with pytest.raises(SendNotAttempted, match="serial transport cannot send greetings"):
+            await transport.send_to_direct_neighbors(
+                text="hello", channel_index=0, link=transport.physical_link(),
+                still_wanted=lambda: True,
+            )
+        await transport.disconnect()
 
     asyncio.run(exercise())
 

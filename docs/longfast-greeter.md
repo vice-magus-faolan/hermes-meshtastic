@@ -1,6 +1,6 @@
 # LongFast greeter
 
-The plugin can welcome neighbors that your radio hears directly on the public LongFast channel. It is off by default and has two separate switches: one to observe, one to transmit. It uses the gateway's existing radio link, so it needs the TCP or serial transport. HTTP cannot receive.
+The plugin can welcome neighbors that your radio hears directly on the public LongFast channel. It is off by default and has two separate switches: one to observe, one to transmit. It uses the gateway's existing radio link. Observation needs the TCP or serial transport, because HTTP cannot receive. Greetings need TCP on a host with non-blocking socket writes, such as Linux; over serial every attempt ends as `not_sent`.
 
 The greeter does not open public chat. It starts no agent turn, grants no tool or command, and leaves the DM and group policies as they are. Someone who answers a greeting on LongFast gets no reply unless you separately allow that channel.
 
@@ -87,19 +87,34 @@ A packet counts only if it is a decoded broadcast on that channel, arrived over 
 
 If listening stops for more than ten minutes, for example through a restart or lost link, a silent period as long as the gap follows, up to `learning_hours`. A different radio or a clock set back starts learning again. So downtime does not cause a wave of welcomes, and someone who arrives during a silent period is learned as a regular.
 
-A candidate that is suppressed is not greeted later. One without a known name has 30 minutes to advertise it.
+A candidate that is suppressed is not greeted later. One without a known name has 30 minutes of listening time to advertise it, counted from when it became a candidate. Further packets without a name do not extend that, and changing either switch ends it.
 
 ## Delivery
 
-A greeting is one plain-text packet with a hop limit of zero: neighbors hear it and nobody relays it. The neighbor is saved before the model is called. The switches, link, preset, channel and utilization are checked again after the wait, and the channel once more in the thread that submits. Each candidate has at most one attempt.
+A greeting is one plain-text packet with a hop limit of zero: neighbors hear it and nobody relays it. The neighbor is saved before the model is called. Each candidate has at most one attempt.
+
+After the model wait, the thread that submits the greeting checks the switches, connection, preset, channel and utilization again, immediately before the write. The write itself never waits. The greeting is given up, not postponed, if:
+
+- 15 seconds have passed since submission began, or the gateway is stopping
+- the SDK has reconnected since the neighbor was heard, even if the link is up again
+- a chat message is being sent, or the radio has fewer than two free queue slots
+- the radio has not reported its queue on the current connection
+- the connection does not accept the whole packet at once
+- the installed Meshtastic SDK is not a 2.7 release
+
+After a reconnect the radio must also report its utilization again. Firmware that never reports its queue never gets a greeting; whether 2.6.11 reports it has not been verified on a radio. If `not_sent` is the only outcome, the gateway log says why.
+
+If a connection takes only part of a packet, the plugin closes it so that the rest cannot corrupt a chat message. The SDK then reconnects, and a chat message sent at that moment can fail. The greeting is not repeated.
+
+Once the operating system has accepted the packet, it cannot be recalled. A slow network, the radio's own queue or a busy channel can still delay it, even past a change of settings.
 
 | Outcome | Meaning |
 | --- | --- |
-| `submitted` | The radio link accepted the packet. This is not proof that anyone heard it |
-| `unconfirmed` | Submission started but could not be confirmed. Never repeated |
-| `not_sent` | Refused before submission, for example because the radio's queue was full |
+| `submitted` | The operating system accepted the whole packet for the radio. This is not proof that the radio sent it or that anyone heard it |
+| `unconfirmed` | The write started but may be incomplete. Never repeated |
+| `not_sent` | Refused before the write, see above |
 | `not_saved` | The neighbor could not be saved, so nothing was sent |
-| `withdrawn_disabled`, `withdrawn_destination`, `withdrawn_channel_load` | Conditions changed during the wait |
+| `withdrawn_disabled`, `withdrawn_destination`, `withdrawn_channel_load` | The switches, the connection or channel, or the utilization changed during the wait |
 
 Utilization must have been reported within ten minutes and be below the limit. Cooldown and hourly cap count listening time and survive restarts, so they never run faster than the clock.
 
