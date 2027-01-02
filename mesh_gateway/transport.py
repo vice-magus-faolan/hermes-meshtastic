@@ -85,6 +85,9 @@ class SendOutcomeIndeterminate(RuntimeError):
 class MeshtasticTransport(abc.ABC):
     """Lifecycle manager for a concrete Meshtastic transport backend."""
 
+    # Whether ``send_to_direct_neighbors`` can ever succeed on this kind of transport.
+    sends_greetings = False
+
     def __init__(
         self,
         *,
@@ -365,13 +368,21 @@ class MeshtasticTransport(abc.ABC):
         )
 
     async def send_to_direct_neighbors(
-        self, *, text: str, channel_index: int, link: Any, still_wanted: Callable[[], bool]
+        self,
+        *,
+        text: str,
+        channel_index: int,
+        link: Any,
+        still_wanted: Callable[[], bool],
+        still_recent: Callable[[], bool],
     ) -> SendReceipt:
         """Broadcast one packet that no node relays: on ``link``, now, or not at all.
 
-        ``still_wanted`` runs in the submitting thread immediately before the
-        write. Nothing here waits for space, a slot or a connection, and once this
-        call has returned, failed or been cancelled, nothing more is written.
+        Both callbacks run in the submitting thread. ``still_wanted`` may read files,
+        so it comes before the checks here. ``still_recent`` must be instant: it is
+        asked last, directly before the write. Nothing here waits for space, a slot
+        or a connection, and once this call has returned, failed or been cancelled,
+        nothing more is written.
         """
 
         client = self._client
@@ -379,18 +390,26 @@ class MeshtasticTransport(abc.ABC):
         given_up = started = False
 
         def submit() -> Any:
-            nonlocal started
             if not still_wanted():
                 raise SendNotAttempted("the greeting is no longer wanted")
             with self._write_gate:
-                if given_up or time.monotonic() >= expires:
+                if given_up:
                     raise SendNotAttempted("the deadline passed before submission")
                 if client is None or client is not self._client or not self.connected:
                     raise SendNotAttempted("link closed before submission")
                 if any(busy is client for busy in self._chat_writes):
                     raise SendNotAttempted("a chat message is being sent")
-                started = True
-                return self._write_to_neighbors(client, link, text, channel_index)
+                return self._write_to_neighbors(client, link, text, channel_index, begin)
+
+        def begin() -> None:
+            """Refuse what has become too late; otherwise the write follows at once."""
+
+            nonlocal started
+            if time.monotonic() >= expires:
+                raise SendNotAttempted("the deadline passed before submission")
+            if not still_recent():
+                raise SendNotAttempted("the greeting comes too late")
+            started = True
 
         def give_up() -> bool:
             """Forbid a later write and say whether one was already started."""
@@ -409,8 +428,10 @@ class MeshtasticTransport(abc.ABC):
         finally:
             give_up()
 
-    def _write_to_neighbors(self, client: Any, link: Any, text: str, channel_index: int) -> Any:
-        del client, link, text, channel_index
+    def _write_to_neighbors(
+        self, client: Any, link: Any, text: str, channel_index: int, begin: Callable[[], None]
+    ) -> Any:
+        del client, link, text, channel_index, begin
         raise SendNotAttempted(f"{self.transport_name} transport cannot send greetings")
 
     async def _confirm_submission(self, submit: Callable[..., Any], *args: Any) -> SendReceipt:
@@ -751,6 +772,8 @@ class SerialMeshtasticTransport(_PubSubMeshtasticTransport):
 class TcpMeshtasticTransport(_PubSubMeshtasticTransport):
     """Meshtastic TCP/protobuf transport backed by the official Python library."""
 
+    sends_greetings = True
+
     def __init__(
         self,
         host: str,
@@ -793,7 +816,9 @@ class TcpMeshtasticTransport(_PubSubMeshtasticTransport):
             self._outdated_queue_status = getattr(client, "queueStatus", None)
         return link
 
-    def _write_to_neighbors(self, client: Any, link: Any, text: str, channel_index: int) -> Any:
+    def _write_to_neighbors(
+        self, client: Any, link: Any, text: str, channel_index: int, begin: Callable[[], None]
+    ) -> Any:
         """Hand one frame to the kernel without waiting, or refuse.
 
         The SDK's own send waits without limit for a queue slot and for socket
@@ -824,6 +849,7 @@ class TcpMeshtasticTransport(_PubSubMeshtasticTransport):
         ready.register(link, select.POLLOUT)
         if ready.poll(0) != [(link.fileno(), select.POLLOUT)]:
             raise SendNotAttempted("the connection is not accepting data")
+        begin()
         try:
             written = link.send(frame, no_wait)
         except BlockingIOError as exc:

@@ -26,13 +26,16 @@ from typing import Any, Callable, Mapping
 
 from .config_schema import ConfigValidationError, normalize_node_id
 from .longfast import (
+    MAX_PACKET_AGE_SECONDS,
     LongFastRadio,
+    Received,
     advertised_name,
     channel_load,
     direct_rf_problem,
     plain_name,
     receive_time_problem,
     verify_longfast,
+    was_received,
 )
 from .transport import MeshtasticTransport, SendNotAttempted, SendOutcomeIndeterminate
 
@@ -242,8 +245,8 @@ class LongFastGreeter:
         self._listening_at: float | None = None
         # The connection in use. What the radio reported on another one is void.
         self._link: Any = None
-        # (channel utilization percent, monotonic arrival time)
-        self._load: tuple[float, float] | None = None
+        # (channel utilization percent, when the radio reported it)
+        self._load: tuple[float, Received] | None = None
         self._recent: OrderedDict[tuple[int, int], None] = OrderedDict()
         # Node ID -> (kind, observed deadline) while no advertised name is known.
         self._unnamed: dict[str, tuple[str, float]] = {}
@@ -456,7 +459,7 @@ class LongFastGreeter:
         gap = now - state.seen_at - step if state.seen_at else 0.0
         state.observed += step
         state.seen_at = now
-        if self._fresh_load(tick) is not None:
+        if self._fresh_load(now, tick) is not None:
             state.load["known_seconds"] = state.load.get("known_seconds", 0.0) + step
 
         learning = self._settings.learning_hours * 3600
@@ -484,11 +487,15 @@ class LongFastGreeter:
         state, report = self._state, channel_load(packet)
         if state is None or report is None:
             return
+        if was_received(packet):
+            # Anyone can transmit under our number. Only the radio itself knows its load.
+            _count(state.ignored, "channel_load_not_local")
+            return
         if receive_time_problem(packet, now=now, connected_at=connected_at) is not None:
             _count(state.ignored, "stale_channel_load")
             return
         utilization, air_time = report
-        self._load = (utilization, time.monotonic())
+        self._load = (utilization, Received.date(packet, now=now, tick=time.monotonic()))
         load = state.load
         load["samples"] = load.get("samples", 0) + 1
         load["sum"] = load.get("sum", 0.0) + utilization
@@ -500,9 +507,9 @@ class LongFastGreeter:
         if air_time is not None:
             load["latest_air_time"] = air_time
 
-    def _fresh_load(self, tick: float) -> float | None:
+    def _fresh_load(self, now: float, tick: float) -> float | None:
         load = self._load  # also read from the submitting thread
-        if load is None or tick - load[1] > _LOAD_MAX_AGE_SECONDS:
+        if load is None or not load[1].within(_LOAD_MAX_AGE_SECONDS, now=now, tick=tick):
             return None
         return load[0]
 
@@ -541,7 +548,10 @@ class LongFastGreeter:
         state.greetings.append(state.observed)
         _count(state.totals, "would_greet")
         if self._settings.public_greetings and self._transport is not None:
-            self._spawn(self._greet(kind, name, radio, self._transport, self._link))
+            # This packet, not the one that began a wait for a name, must still be recent
+            # when the greeting is written. Nothing after this point restarts its age.
+            heard = Received.date(packet, now=now, tick=time.monotonic())
+            self._spawn(self._greet(kind, name, heard, radio, self._transport, self._link))
 
     def _candidate(
         self, state: GreeterState, previous: list[float] | None, now: float
@@ -600,7 +610,7 @@ class LongFastGreeter:
         return None
 
     def _load_problem(self, settings: GreeterSettings) -> str | None:
-        utilization = self._fresh_load(time.monotonic())
+        utilization = self._fresh_load(time.time(), time.monotonic())
         if utilization is None:
             return "channel_load_unknown"
         return "channel_busy" if utilization >= settings.max_channel_utilization else None
@@ -608,7 +618,13 @@ class LongFastGreeter:
     # Greeting ------------------------------------------------------------------
 
     async def _greet(
-        self, kind: str, name: str, radio: LongFastRadio, transport: MeshtasticTransport, link: Any
+        self,
+        kind: str,
+        name: str,
+        heard: Received,
+        radio: LongFastRadio,
+        transport: MeshtasticTransport,
+        link: Any,
     ) -> None:
         """Submit one greeting at most once; every uncertainty ends in silence."""
 
@@ -617,18 +633,46 @@ class LongFastGreeter:
         outcome = "not_saved"
         if await self._save():
             template = _another(_OPENINGS[kind], self._last_opening)
-            line = await self._write_line()
-            text = self._fit(template.format(name=name, station=self._station), line)
-            self._advance()  # notice an interruption during the model wait
-            outcome = await self._submit(text, radio, transport, link)
-            if outcome in ("submitted", "unconfirmed"):
-                self._last_opening = template
-                if text.endswith(line):
-                    self._last_line = line
+            opening = template.format(name=name, station=self._station)
+            outcome = self._futile(opening, heard, transport)
+            if outcome is None:
+                line = await self._write_line()
+                text = self._fit(opening, line)
+                self._advance()  # notice an interruption during the model wait
+                outcome = await self._submit(text, heard, radio, transport, link)
+                if outcome in ("submitted", "unconfirmed"):
+                    self._last_opening = template
+                    if text.endswith(line):
+                        self._last_line = line
         if self._state is not None:
             _count(self._state.outcomes, outcome)
             self._save_due = True
         logger.info("LongFast greeting for a %s neighbor: %s", kind, outcome)
+
+    def _futile(
+        self, opening: str, heard: Received, transport: MeshtasticTransport
+    ) -> str | None:
+        """Spare the model a greeting that is already certain not to go out."""
+
+        if not self._is_recent(heard):
+            return "withdrawn_stale"
+        if not transport.sends_greetings:
+            logger.warning(
+                "LongFast greeting not sent: the %s transport cannot send greetings",
+                transport.transport_name,
+            )
+            return "not_sent"
+        if len(opening.encode("utf-8")) > self._max_bytes:
+            logger.warning(
+                "LongFast greeting not sent: the opening exceeds the text_chunk_bytes limit of %d",
+                self._max_bytes,
+            )
+            return "not_sent"
+        return None
+
+    @staticmethod
+    def _is_recent(heard: Received) -> bool:
+        return heard.within(MAX_PACKET_AGE_SECONDS, now=time.time(), tick=time.monotonic())
 
     def _fit(self, opening: str, line: str) -> str:
         text = f"{opening} {line}"
@@ -639,7 +683,8 @@ class LongFastGreeter:
     ) -> str | None:
         """Check everything that may have changed since the neighbor was heard.
 
-        Runs in the submitting thread, so nothing but the write itself comes after.
+        Runs in the submitting thread. Only the transport's own checks, the age of
+        the hearing and the write itself come after.
         """
 
         try:
@@ -662,21 +707,39 @@ class LongFastGreeter:
         return "withdrawn_channel_load" if self._load_problem(settings) else None
 
     async def _submit(
-        self, text: str, radio: LongFastRadio, transport: MeshtasticTransport, link: Any
+        self,
+        text: str,
+        heard: Received,
+        radio: LongFastRadio,
+        transport: MeshtasticTransport,
+        link: Any,
     ) -> str:
-        if len(text.encode("utf-8")) > self._max_bytes:
-            return "not_sent"
+        loop = asyncio.get_running_loop()
         withdrawn: list[str] = []
 
         def still_wanted() -> bool:
             reason = self._withdrawal(radio, transport, link)
+            if reason == "withdrawn_learning":
+                # Nobody waits for a name through learning, even if the setting is
+                # lowered again before the next refresh could see it.
+                loop.call_soon_threadsafe(self._unnamed.clear)
             if reason is not None:
                 withdrawn.append(reason)
             return reason is None
 
+        def still_recent() -> bool:
+            recent = self._is_recent(heard)
+            if not recent:
+                withdrawn.append("withdrawn_stale")
+            return recent
+
         try:
             await transport.send_to_direct_neighbors(
-                text=text, channel_index=radio.channel_index, link=link, still_wanted=still_wanted
+                text=text,
+                channel_index=radio.channel_index,
+                link=link,
+                still_wanted=still_wanted,
+                still_recent=still_recent,
             )
         except SendNotAttempted as exc:
             if withdrawn:

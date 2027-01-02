@@ -15,10 +15,10 @@ KEY = "hermes-meshtastic"
 PYTHON_MINOR = f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
-def run(*args, capture=False, cwd=SCRATCH, env=None):
+def run(*args, capture=False, cwd=SCRATCH, env=None, timeout=90):
     return subprocess.run(
         [str(arg) for arg in args], stdin=subprocess.DEVNULL, cwd=cwd, text=True,
-        check=True, capture_output=capture, timeout=90, env=env,
+        check=True, capture_output=capture, timeout=timeout, env=env,
     ).stdout
 
 
@@ -72,9 +72,9 @@ def selected_python():
     return python
 
 
-def run_installed(python, *args, cwd=SCRATCH):
+def run_installed(python, *args, **options):
     # Only the test runner is on PYTHONPATH. PM must provide Hermes and the SDK.
-    run(python, *args, cwd=cwd, env={**os.environ, "PYTHONPATH": "/opt/check-tools"})
+    run(python, *args, env={**os.environ, "PYTHONPATH": "/opt/check-tools"}, **options)
 
 
 def main():
@@ -113,7 +113,10 @@ def main():
     run_installed(python, "-m", "hermes_cli.main", "plugins", "doctor", SOURCE, "--ci")
     run_installed(python, "-m", "hermes_cli.main", "plugins", "doctor", installed, "--ci")
     check_enabled(python)
-    run_installed(python, "-m", "pytest", "-ra", "-p", "no:cacheprovider", "tests", cwd=SOURCE)
+    # The whole suite is one command and takes over a minute on a busy host.
+    run_installed(
+        python, "-m", "pytest", "-ra", "-p", "no:cacheprovider", "tests", cwd=SOURCE, timeout=300
+    )
 
 
 def check_enabled(python):

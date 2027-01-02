@@ -173,9 +173,10 @@ class Held:
 class Station:
     """One simulated gateway process around the installed plugin and its radio."""
 
-    def __init__(self, monkeypatch, port=None):
+    def __init__(self, monkeypatch, port=None, platform=None):
         self._patch = monkeypatch
         self._port = port  # a loopback listener to dial instead of the inert socket
+        self._platform = platform or {"transport": "tcp", "tcp_host": "127.0.0.1"}
         self.wall, self.mono = time.time(), 1000.0
         self.sent, self.prompts, self.turns = [], [], []
         self.model = self._model
@@ -198,10 +199,9 @@ class Station:
             discover_plugins(force=True)
         from gateway.platform_registry import platform_registry
 
-        config = PlatformConfig(enabled=True, extra={
-            "transport": "tcp", "tcp_host": "127.0.0.1", "node_name": "Base One",
-            "dm_policy": "allowlist", "dm_allowlist": [f"!{FRIEND:08x}"],
-            "group_policy": "disabled",
+        config = PlatformConfig(enabled=True, extra=self._platform | {
+            "node_name": "Base One", "dm_policy": "allowlist",
+            "dm_allowlist": [f"!{FRIEND:08x}"], "group_policy": "disabled",
         })
         installed = type(platform_registry.create_adapter("meshtastic", config)).__module__
         package = import_module(installed).__package__
@@ -211,10 +211,10 @@ class Station:
         else:
             self.client.portNumber = self._port
             self.client.myConnect()
-        self._patch.setattr(
-            import_module(".transport", package), "_default_tcp_client_factory",
-            lambda *_: self.client,
-        )
+        for factory in ("_default_tcp_client_factory", "_default_serial_client_factory"):
+            self._patch.setattr(
+                import_module(".transport", package), factory, lambda *_: self.client
+            )
         self._patch.setattr(
             import_module(".greeter", package), "time",
             SimpleNamespace(time=lambda: self.wall, monotonic=lambda: self.mono),
@@ -325,10 +325,12 @@ class Station:
     async def hear(self, sender, name="Trail Node", **overrides):
         await self.receive(self.named(sender, name, **overrides))
 
-    def load(self, percent=5.0, **overrides):
+    def load(self, percent=5.0, group="device_metrics", **overrides):
+        """The radio's own report, as its firmware hands it to a connected client."""
+
         telemetry = telemetry_pb2.Telemetry()
-        telemetry.device_metrics.channel_utilization = percent
-        telemetry.device_metrics.air_util_tx = 0.5
+        metrics = getattr(telemetry, group)
+        metrics.channel_utilization, metrics.air_util_tx = percent, 0.5
         fields = {"rx_rssi": 0, "rx_snr": 0, "hop_start": 0, "channel": 0} | overrides
         return self.packet(LOCAL, "TELEMETRY_APP", telemetry.SerializeToString(), **fields)
 
@@ -388,10 +390,10 @@ def station(monkeypatch, registered_platform):
     shutil.rmtree(HOME / "plugin-data", ignore_errors=True)
 
     @asynccontextmanager
-    async def run(*, learned=True, port=None, **settings):
+    async def run(*, learned=True, port=None, platform=None, **settings):
         if settings:
             configure(**settings)
-        running = Station(monkeypatch, port)
+        running = Station(monkeypatch, port, platform)
         await running.boot()
         try:
             if learned:
@@ -688,6 +690,98 @@ def test_channel_load_must_be_known_fresh_and_low(station):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize(("reported", "forged"), [(60.0, 0.1), (5.0, 99.0)])
+def test_load_heard_over_the_air_under_our_number_decides_nothing(station, reported, forged):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.report_load(reported)
+            await air.report_load(forged, rx_rssi=-70)
+            await air.hear(FIRST_NEIGHBOR)
+            busy = reported > 20
+            assert len(air.sent) == (not busy)
+            assert air.report()["suppressed"] == ({"channel_busy": 1} if busy else {})
+
+    asyncio.run(exercise())
+
+
+def test_any_trace_of_reception_disqualifies_a_load_report(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            before = air.report()["channel_load"]
+            accepted = []
+            for trace in (
+                {"rx_rssi": -70}, {"rx_snr": 6.5}, {"rx_snr": -12.25},
+                {"via_mqtt": True}, {"relay_node": 0x42}, {"hop_start": 3, "hop_limit": 2},
+                {"delayed": 2},
+                # LoRa, MQTT, UDP multicast and another client of the radio.
+                *({"transport_mechanism": mechanism} for mechanism in (1, 5, 6, 7)),
+            ):
+                samples = air.report()["channel_load"]["samples"]
+                await air.report_load(99.0, **trace)
+                if air.report()["channel_load"]["samples"] != samples:
+                    accepted.append(trace)
+            assert accepted == []
+            assert air.report()["channel_load"] == before
+            assert air.report()["ignored_packets"] == {"channel_load_not_local": 11}
+
+    asyncio.run(exercise())
+
+
+def test_received_load_does_not_stand_in_for_a_missing_or_expired_report(station):
+    async def exercise():
+        async with station(learned=False, **ACTIVE) as air:
+            await air.listen(25 * HOUR)
+            await air.report_load(5.0, rx_rssi=-70)
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.report()["channel_load"]["samples"] == 0
+            await air.report_load(5.0)
+            await air.listen(11 * 60)
+            await air.report_load(5.0, rx_snr=6.5)
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert air.sent == []
+            assert air.report()["suppressed"] == {"channel_load_unknown": 2}
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {},  # made for the client only
+        {"group": "local_stats"},
+        # A copy of what the radio also broadcast, marked as relayed by itself.
+        {"hop_start": 3, "hop_limit": 3, "relay_node": LOCAL & 0xFF},
+    ],
+    ids=["client only", "local stats", "copy of a broadcast"],
+)
+def test_every_form_of_the_radios_own_load_report_counts(station, form):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.report_load(60.0, **form)
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.report()["suppressed"] == {"channel_busy": 1}
+            await air.report_load(4.0, **form)
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert len(air.sent) == 1
+            load = air.report()["channel_load"]
+            assert (load["samples"], load["max_percent"], load["latest_percent"]) == (3, 60.0, 4.0)
+            assert air.report()["ignored_packets"] == {}
+
+    asyncio.run(exercise())
+
+
+def test_load_report_ages_while_the_host_is_suspended(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            air.pass_time(5 * 60)
+            air.wall += 9 * 60  # the monotonic clock stands still meanwhile
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == []
+            assert air.report()["suppressed"] == {"channel_load_unknown": 1}
+
+    asyncio.run(exercise())
+
+
 def test_cooldown_and_hourly_cap_hold_across_restart(station):
     async def exercise():
         async with station(**ACTIVE, cooldown_minutes=10) as air:
@@ -945,6 +1039,175 @@ def test_everything_is_checked_in_the_submitting_thread(station, change, outcome
             await held.finish()
             await air.settle()
             assert air.sent == [] and air.outcomes == {outcome: 1}
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("age", "wall", "mono", "greeted"),
+    [
+        (0, 0, 0, True),
+        (0, 120, 120, True),
+        (0, 121, 121, False),
+        # Time the packet had already spent at the radio counts.
+        (100, 20, 20, True),
+        (100, 21, 21, False),
+        # A radio clock ahead of ours buys no extra time.
+        (-100, 120, 120, True),
+        (-100, 121, 121, False),
+        # Either clock is enough: a suspended host, one whose clock was held back,
+        # and one whose clock was set to before the hearing.
+        (0, 9 * 60, 0, False),
+        (0, 0, 121, False),
+        (0, -5, 0, False),
+    ],
+)
+def test_hearing_expires_on_either_clock_during_the_model_wait(
+    station, age, wall, mono, greeted
+):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            async def slow(**_):
+                air.wall += wall
+                air.mono += mono
+                return MODEL_LINE
+
+            air.model = slow
+            air.pass_time(10)  # so that the clock set back is still later than the load report
+            air.wall = float(int(air.wall) + 1)  # whole seconds, as the radio counts them
+            await air.hear(FIRST_NEIGHBOR, rx_time=int(air.wall) - age)
+            assert len(air.sent) == greeted
+            assert air.outcomes == {"submitted" if greeted else "withdrawn_stale": 1}
+            # A refused greeting is not made up for when the neighbor is heard again.
+            air.model = air._model
+            await _next_hour(air)
+            await air.hear(FIRST_NEIGHBOR)
+            assert len(air.sent) == greeted
+
+    asyncio.run(exercise())
+
+
+def test_save_that_stalls_for_hours_ends_in_silence(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            reached, release, _ = _hold_first_call(monkeypatch, air.greeter._ctx.state, "set")
+            await air.deliver(air.named(FIRST_NEIGHBOR))
+            assert await asyncio.to_thread(reached.wait, 5)
+            for _ in range(36):  # three hours, and the utilization stays known
+                air.pass_time(5 * 60)
+                await air.deliver(air.load())
+            release.set()
+            await air.settle()
+            assert air.sent == [] and air.outcomes == {"withdrawn_stale": 1}
+            assert air.prompts == []
+            # Control: nothing but the age of that hearing was in the way.
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == []
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert len(air.sent) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("seconds", "outcome"), [(9 * 60, "withdrawn_stale"), (6 * HOUR, "withdrawn_channel_load")]
+)
+def test_suspend_before_the_final_checks_ends_in_silence(station, seconds, outcome):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            held = Held(air.adapter._transport)
+            await air.deliver(air.named(FIRST_NEIGHBOR))
+            await held.reached()
+            air.wall += seconds  # and the greeter has no chance to notice the gap
+            await held.finish()
+            await air.settle()
+            assert air.sent == [] and air.outcomes == {outcome: 1}
+
+    asyncio.run(exercise())
+
+
+def _before_the_write(monkeypatch, event):
+    """Run ``event`` once the greeting has passed every check but the very last ones."""
+
+    def version(name):
+        if name == "meshtastic":
+            event()
+        return "2.7.11"
+
+    monkeypatch.setattr("importlib.metadata.version", version)
+
+
+def test_suspend_after_the_other_checks_ends_in_silence(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            _before_the_write(monkeypatch, lambda: setattr(air, "wall", air.wall + 9 * 60))
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.outcomes == {"withdrawn_stale": 1}
+
+    asyncio.run(exercise())
+
+
+def test_deadline_that_passes_after_the_other_checks_still_holds(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            air.adapter._transport._send_timeout_seconds = 0.2
+            _before_the_write(monkeypatch, lambda: time.sleep(0.4))
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.outcomes == {"not_sent": 1}
+
+    asyncio.run(exercise())
+
+
+def test_learning_seen_only_by_the_final_check_ends_every_wait_for_a_name(station):
+    async def exercise():
+        short = ACTIVE | {"learning_hours": 1, "cooldown_minutes": 5}
+        async with station(learned=False, **short) as air:
+            await air.listen(2 * HOUR)
+            await air.report_load()
+            await air.receive(air.packet(FIRST_NEIGHBOR))  # waits for its name
+            held = Held(air.adapter._transport)
+            await air.deliver(air.named(FIRST_NEIGHBOR + 1))
+            await held.reached()
+            configure(**short | {"learning_hours": 24})
+            await held.finish()
+            await air.settle()
+            assert air.sent == [] and air.outcomes == {"withdrawn_learning": 1}
+
+            # Lowered again before the greeter's own refresh ever saw the change.
+            configure(**short)
+            air.pass_time(6 * 60)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR, name="Late Name")
+            assert air.sent == [] and air.report()["would_greet"] == 1
+            # Control: a neighbor first heard now is greeted.
+            await air.hear(FIRST_NEIGHBOR + 2)
+            assert len(air.sent) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("platform", "reason"),
+    [
+        (
+            {"transport": "tcp", "tcp_host": "127.0.0.1", "text_chunk_bytes": 60},
+            "text_chunk_bytes limit of 60",
+        ),
+        ({"transport": "serial", "serial_path": "/dev/null"}, "serial transport"),
+    ],
+)
+def test_greeting_that_can_never_go_out_says_why_and_asks_no_model(
+    station, caplog, platform, reason
+):
+    async def exercise():
+        async with station(platform=platform, **ACTIVE) as air:
+            await air.hear(FIRST_NEIGHBOR, name="Ridge Runner")
+            assert air.sent == [] and air.outcomes == {"not_sent": 1}
+            logged = [r.getMessage() for r in caplog.records if r.name.endswith(".greeter")]
+            (refusal,) = [message for message in logged if "greeting not sent" in message]
+            assert reason in refusal
+            assert not re.search(rf"Ridge|{FIRST_NEIGHBOR:x}", " ".join(logged))
+            assert air.prompts == []
 
     asyncio.run(exercise())
 
@@ -1230,7 +1493,7 @@ def test_serial_link_refuses_greetings():
         with pytest.raises(SendNotAttempted, match="serial transport cannot send greetings"):
             await transport.send_to_direct_neighbors(
                 text="hello", channel_index=0, link=transport.physical_link(),
-                still_wanted=lambda: True,
+                still_wanted=lambda: True, still_recent=lambda: True,
             )
         await transport.disconnect()
 
@@ -1288,11 +1551,29 @@ def _hold_first_call(monkeypatch, owner, name):
     return reached, release, finished
 
 
+class _WatchedLock:
+    """A lock that announces everyone who comes for it, before they may have to wait."""
+
+    def __init__(self, lock):
+        self._lock, self._arrivals = lock, threading.Semaphore(0)
+
+    def __enter__(self):
+        self._arrivals.release()
+        self._lock.acquire()
+
+    def __exit__(self, *_):
+        self._lock.release()
+
+    async def arrival(self):
+        assert await asyncio.to_thread(self._arrivals.acquire, timeout=5)
+
+
 @pytest.mark.parametrize("stage", ["worker started", "storage reached"])
 def test_older_save_never_replaces_what_shutdown_saved(station, monkeypatch, stage):
     async def exercise():
         async with station(**ACTIVE) as air:
             greeter = air.greeter
+            lock = greeter._write_lock = _WatchedLock(greeter._write_lock)
             owner, name = {
                 "worker started": (greeter, "_write_state"),
                 "storage reached": (greeter._ctx.state, "set"),
@@ -1303,8 +1584,14 @@ def test_older_save_never_replaces_what_shutdown_saved(station, monkeypatch, sta
             # Heard after the older copy was taken, so only shutdown can save it.
             await air.deliver(air.packet(FIRST_NEIGHBOR + 1))
             stopping = asyncio.create_task(greeter.stop())
-            # Shutdown either finishes first or waits for the older save. Allow both.
-            await asyncio.wait({stopping}, timeout=0.5)
+            if stage == "worker started":
+                # Shutdown has saved and finished before the older save goes on.
+                await asyncio.wait_for(stopping, 5)
+            else:
+                # The older save is in storage, and shutdown's has come to wait for it.
+                await lock.arrival()
+                await lock.arrival()
+                assert not stopping.done()
             release.set()
             await asyncio.wait_for(stopping, 5)
             assert await asyncio.to_thread(finished.wait, 5)
