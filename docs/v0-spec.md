@@ -93,6 +93,11 @@ Define an implementation-ready V0 contract for a Hermes-native Meshtastic platfo
   - last probe failure
   - last error
 
+9) Optional LongFast greeter
+- Off by default; observation and public greetings are enabled separately. Behavior and limits are specified in [LongFast greeter](longfast-greeter.md).
+- It observes packets the adapter already receives and never configures or queries the radio.
+- It is the only path that transmits without a request: one plain-text, zero-hop packet to the verified public LongFast channel, never repeated. It opens no session and does not change DM, group or outbound target authorization.
+
 ## Configuration contract (V0)
 
 For a private TCP profile, set `MESHTASTIC_DM_ALLOWLIST=!89abcdef` in the gateway environment and use the same peer in the adapter configuration. The environment variable is the native gateway's sender list; a YAML adapter allowlist alone does not grant gateway access. Leave allow-all disabled. Example `config.yaml`:

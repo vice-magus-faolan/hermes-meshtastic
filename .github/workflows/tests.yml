@@ -26,13 +26,13 @@ jobs:
           persist-credentials: false
           # On pull_request, test the submitted revision, not a synthetic merge.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Verify committed source on stock Hermes v1.0.8
+      - name: Verify committed source on stock Hermes v1.1.2
         env:
           VERIFY_PYTHON: ${{ matrix.python-version }}
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          timeout 1200 bash scripts/verify "$VERIFY_PYTHON" 1.0.8
+          timeout 1200 bash scripts/verify "$VERIFY_PYTHON" 1.1.2
 
   # Earlier stock releases this plugin still supports.
   compat:
@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        hermes-version: ["1.0.7", "0.23.6"]
+        hermes-version: ["1.0.8", "1.0.7", "0.23.6"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

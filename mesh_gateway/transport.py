@@ -15,8 +15,14 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import importlib
+import importlib.metadata
 import inspect
 import logging
+import secrets
+import select
+import socket
+import threading
+import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import urljoin
 
@@ -35,6 +41,11 @@ _RECONNECT_BASE_DELAY_SECONDS = 1.0
 _RECONNECT_MAX_DELAY_SECONDS = 8.0
 _KEEPALIVE_FAILURES_BEFORE_RECONNECT = 2
 _BROADCAST_NODE_NUM = 0xFFFFFFFF
+# A greeting leaves at least this many slots of the radio's queue to chat.
+_QUEUE_SLOTS_FOR_CHAT = 1
+# Greetings rely on how the SDK keeps its socket and queue report, tested with
+# 2.7.11. Another release line is refused until someone has looked at it.
+_GREETING_SDK_RELEASE = "2.7."
 
 
 @dataclass(frozen=True)
@@ -100,6 +111,11 @@ class MeshtasticTransport(abc.ABC):
         self._keepalive_task: asyncio.Task[None] | None = None
         self._inbound_handler: InboundHandler | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
+        # Keeps a greeting from landing inside or ahead of a chat message. Never
+        # held while waiting: chat only registers under it, a greeting only writes
+        # what the kernel takes at once.
+        self._write_gate = threading.Lock()
+        self._chat_writes: list[Any] = []  # the client of each chat write in progress
 
         self._reconnect_attempts = 0
         self._keepalive_failures = 0
@@ -122,6 +138,19 @@ class MeshtasticTransport(abc.ABC):
     def _client_link_ready(self, client: Any) -> bool:
         """Optional live SDK state beyond the lifetime of the owned client."""
         return client is not None
+
+    def live_link(self) -> tuple[Any, float] | None:
+        """Return the connected client and when its link opened (epoch seconds)."""
+
+        client, opened = self._client, self._last_connect_at
+        if client is None or opened is None or not self.connected:
+            return None
+        return client, opened.timestamp()
+
+    def physical_link(self) -> Any:
+        """Identify the connection in use, which an SDK may replace inside one client."""
+
+        return self._client
 
     def set_inbound_handler(self, handler: InboundHandler | None) -> None:
         """Register the adapter callback used for transport-originated inbound packets."""
@@ -331,17 +360,65 @@ class MeshtasticTransport(abc.ABC):
 
         if not await self.ensure_connected() or self._client is None:
             raise SendNotAttempted("transport is not connected")
+        return await self._confirm_submission(
+            self._submit_text, self._client, text, destination_id, channel_index
+        )
+
+    async def send_to_direct_neighbors(
+        self, *, text: str, channel_index: int, link: Any, still_wanted: Callable[[], bool]
+    ) -> SendReceipt:
+        """Broadcast one packet that no node relays: on ``link``, now, or not at all.
+
+        ``still_wanted`` runs in the submitting thread immediately before the
+        write. Nothing here waits for space, a slot or a connection, and once this
+        call has returned, failed or been cancelled, nothing more is written.
+        """
+
+        client = self._client
+        expires = time.monotonic() + self._send_timeout_seconds
+        given_up = started = False
+
+        def submit() -> Any:
+            nonlocal started
+            if not still_wanted():
+                raise SendNotAttempted("the greeting is no longer wanted")
+            with self._write_gate:
+                if given_up or time.monotonic() >= expires:
+                    raise SendNotAttempted("the deadline passed before submission")
+                if client is None or client is not self._client or not self.connected:
+                    raise SendNotAttempted("link closed before submission")
+                if any(busy is client for busy in self._chat_writes):
+                    raise SendNotAttempted("a chat message is being sent")
+                started = True
+                return self._write_to_neighbors(client, link, text, channel_index)
+
+        def give_up() -> bool:
+            """Forbid a later write and say whether one was already started."""
+
+            nonlocal given_up
+            with self._write_gate:
+                given_up = True
+                return started
+
+        try:
+            return await self._confirm_submission(submit)
+        except SendOutcomeIndeterminate as exc:
+            if give_up():
+                raise
+            raise SendNotAttempted("gave up before submission") from exc
+        finally:
+            give_up()
+
+    def _write_to_neighbors(self, client: Any, link: Any, text: str, channel_index: int) -> Any:
+        del client, link, text, channel_index
+        raise SendNotAttempted(f"{self.transport_name} transport cannot send greetings")
+
+    async def _confirm_submission(self, submit: Callable[..., Any], *args: Any) -> SendReceipt:
+        """Run one blocking submission and say what is known about its outcome."""
 
         try:
             raw = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._submit_text,
-                    self._client,
-                    text,
-                    destination_id,
-                    channel_index,
-                ),
-                timeout=self._send_timeout_seconds,
+                asyncio.to_thread(submit, *args), timeout=self._send_timeout_seconds
             )
         # An HTTP connect timeout means the only request (redirects are never
         # followed) did not open a connection, so nothing was submitted.
@@ -366,7 +443,13 @@ class MeshtasticTransport(abc.ABC):
     ) -> Any:
         if client is not self._client or not self.connected:
             raise SendNotAttempted("link closed before submission")
-        return self._send_text_client(client, text, destination_id, channel_index)
+        with self._write_gate:
+            self._chat_writes.append(client)
+        try:
+            return self._send_text_client(client, text, destination_id, channel_index)
+        finally:
+            with self._write_gate:
+                self._chat_writes.remove(client)
 
     def status(self) -> TransportStatus:
         """Return serializable status for adapter probes and diagnostics."""
@@ -588,6 +671,24 @@ class _PubSubMeshtasticTransport(MeshtasticTransport):
         future.add_done_callback(_log_result)
 
 
+def _neighbor_frame(text: str, channel_index: int) -> tuple[int, bytes]:
+    """Encode a zero-hop text broadcast in the radio's documented stream framing."""
+
+    mesh_pb2 = importlib.import_module("meshtastic.protobuf.mesh_pb2")
+    portnums_pb2 = importlib.import_module("meshtastic.protobuf.portnums_pb2")
+    packet = mesh_pb2.MeshPacket(
+        to=_BROADCAST_NODE_NUM,
+        channel=channel_index,
+        id=secrets.randbelow(0xFFFFFFFF) + 1,
+        hop_limit=0,
+        priority=mesh_pb2.MeshPacket.Priority.BACKGROUND,
+    )
+    packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+    packet.decoded.payload = text.encode("utf-8")
+    body = mesh_pb2.ToRadio(packet=packet).SerializeToString()
+    return packet.id, b"\x94\xc3" + len(body).to_bytes(2, "big") + body
+
+
 def _sdk_inbound_payload(packet: Any, client: Any) -> dict[str, Any] | None:
     """Classify wire destinations before handing the packet to adapter policy."""
     if not isinstance(packet, dict):
@@ -668,12 +769,72 @@ class TcpMeshtasticTransport(_PubSubMeshtasticTransport):
         self._host = host
         self._port = port
         self._client_factory = client_factory or _default_tcp_client_factory
+        self._link: Any = None
+        # The queue report left over from before the SDK last reconnected.
+        self._outdated_queue_status: Any = None
 
     def _open_client(self) -> Any:
         return self._client_factory(self._host, self._port)
 
+    def _after_connect(self, client: Any) -> None:
+        super()._after_connect(client)
+        self._link, self._outdated_queue_status = getattr(client, "socket", None), None
+
     def _client_link_ready(self, client: Any) -> bool:
         return client is not None and client.isConnected.is_set()
+
+    def physical_link(self) -> Any:
+        """The SDK's socket. It is replaced in place while the client stays connected."""
+
+        client = self._client
+        link = getattr(client, "socket", None)
+        if link is not self._link:
+            self._link = link
+            self._outdated_queue_status = getattr(client, "queueStatus", None)
+        return link
+
+    def _write_to_neighbors(self, client: Any, link: Any, text: str, channel_index: int) -> Any:
+        """Hand one frame to the kernel without waiting, or refuse.
+
+        The SDK's own send waits without limit for a queue slot and for socket
+        space, and reconnects when a write fails, so a greeting could go out long
+        after it was given up. This writes the same frame to the same socket in a
+        single call that cannot block.
+        """
+
+        no_wait = getattr(socket, "MSG_DONTWAIT", None)
+        if no_wait is None or not hasattr(select, "poll"):
+            raise SendNotAttempted("this platform has no non-blocking socket write")
+        if not importlib.metadata.version("meshtastic").startswith(_GREETING_SDK_RELEASE):
+            raise SendNotAttempted("greetings are untested with this Meshtastic SDK release")
+        if link is None or link is not client.socket:
+            raise SendNotAttempted("the connection was replaced")
+        # A Python-level timeout would make even a non-blocking write wait.
+        if link.gettimeout():
+            raise SendNotAttempted("the connection uses a write timeout")
+        status = getattr(client, "queueStatus", None)
+        if status is None or status is self._outdated_queue_status:
+            raise SendNotAttempted("the radio has not reported its transmit queue")
+        if status.free <= _QUEUE_SLOTS_FOR_CHAT:
+            raise SendNotAttempted("the radio's transmit queue is full")
+
+        packet_id, frame = _neighbor_frame(text, channel_index)
+        # Ample space makes a partial write unlikely; the write itself decides.
+        ready = select.poll()
+        ready.register(link, select.POLLOUT)
+        if ready.poll(0) != [(link.fileno(), select.POLLOUT)]:
+            raise SendNotAttempted("the connection is not accepting data")
+        try:
+            written = link.send(frame, no_wait)
+        except BlockingIOError as exc:
+            raise SendNotAttempted("the connection is not accepting data") from exc
+        if written != len(frame):
+            # The radio would take the next message for the rest of this frame.
+            # Ending the connection discards it, and the SDK opens a new one.
+            link.shutdown(socket.SHUT_RDWR)
+            raise RuntimeError("the connection took only part of the packet")
+        status.free -= 1  # as the SDK counts its own, until the radio reports again
+        return {"id": packet_id}
 
     def _probe_client(self, client: Any) -> dict[str, Any]:
         local_node = getattr(client, "localNode", None)

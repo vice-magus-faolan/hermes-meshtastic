@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import json
 import logging
 import os
 from collections import OrderedDict
@@ -21,6 +22,7 @@ from typing import Any, Mapping, Optional
 
 from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
+from hermes_constants import get_hermes_home
 
 from .config_schema import (
     ConfigValidationError,
@@ -29,6 +31,7 @@ from .config_schema import (
     parse_config,
     validate_config as validate_meshtastic_config,
 )
+from .greeter import LongFastGreeter
 from .transport import MeshtasticTransport, SendNotAttempted, SendOutcomeIndeterminate, make_transport
 
 logger = logging.getLogger(__name__)
@@ -146,6 +149,7 @@ class MeshtasticAdapter(BasePlatformAdapter):
             tcp_host=self._cfg.tcp_host,
             tcp_port=self._cfg.tcp_port,
         )
+        self._greeter: LongFastGreeter | None = kwargs.get("greeter")
 
     @property
     def name(self) -> str:
@@ -161,6 +165,12 @@ class MeshtasticAdapter(BasePlatformAdapter):
         ok = await self._transport.connect()
         if ok:
             self._mark_connected()
+            if self._greeter is not None:
+                await self._greeter.start(
+                    self._transport,
+                    station=self._cfg.node_name,
+                    max_bytes=self._cfg.text_chunk_bytes,
+                )
             return True
 
         self._mark_disconnected()
@@ -174,6 +184,8 @@ class MeshtasticAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._set_transport_inbound_handler(None)
+        if self._greeter is not None:
+            await self._greeter.stop(self._transport)
         await self._transport.disconnect()
         self._mark_disconnected()
 
@@ -244,6 +256,10 @@ class MeshtasticAdapter(BasePlatformAdapter):
 
     async def handle_inbound(self, payload: Mapping[str, Any]) -> bool:
         """Normalize, policy-check, and route inbound packets into Hermes."""
+
+        # The greeter only watches. Chat admission below never depends on it.
+        if self._greeter is not None:
+            self._greeter.observe(payload)
 
         try:
             route = self.normalize_inbound(payload)
@@ -562,6 +578,7 @@ class MeshtasticAdapter(BasePlatformAdapter):
             "last_probe_failure": status.last_probe_failure,
             "last_error": status.last_error or getattr(self, "_fatal_error_message", None),
             "implemented": True,
+            "longfast_greeter": self._greeter.report() if self._greeter is not None else None,
         }
 
 
@@ -671,13 +688,29 @@ def _env_enablement() -> dict | None:
     return seed
 
 
+def _setup_cli(parser: Any) -> None:
+    """Local operator commands. They read saved state and never open the radio."""
+
+    commands = parser.add_subparsers(dest="meshtastic_command", required=True)
+    commands.add_parser("greeter", help="Show LongFast greeter observations as JSON")
+
+
 def register(ctx) -> None:
     """Plugin entrypoint: register Meshtastic platform adapter."""
 
+    # Shared by every adapter of this registration, so replacing one keeps what
+    # the greeter learned. Off unless its plugin setting is enabled.
+    greeter = LongFastGreeter(ctx, get_hermes_home())
+    ctx.register_cli_command(
+        "meshtastic",
+        "Inspect the Meshtastic gateway plugin",
+        _setup_cli,
+        lambda _args: print(json.dumps(greeter.saved_report(), indent=2)),
+    )
     ctx.register_platform(
         name="meshtastic",
         label="Meshtastic",
-        adapter_factory=lambda cfg: MeshtasticAdapter(cfg),
+        adapter_factory=lambda cfg: MeshtasticAdapter(cfg, greeter=greeter),
         check_fn=check_requirements,
         validate_config=validate_config,
         is_connected=is_connected,
