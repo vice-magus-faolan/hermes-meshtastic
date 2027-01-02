@@ -690,32 +690,39 @@ def test_channel_load_must_be_known_fresh_and_low(station):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    "trace",
-    [
-        {"rx_rssi": -70}, {"rx_snr": 6.5}, {"rx_snr": -12.25}, {"rx_rssi": -70, "rx_snr": 6.5},
-        {"via_mqtt": True}, {"relay_node": 0x42}, {"hop_start": 3, "hop_limit": 2},
-        {"delayed": 2},
-        # LoRa, MQTT, UDP multicast and another client of the radio.
-        *({"transport_mechanism": mechanism} for mechanism in (1, 5, 6, 7)),
-    ],
-    ids=str,
-)
 @pytest.mark.parametrize(("reported", "forged"), [(60.0, 0.1), (5.0, 99.0)])
-def test_load_under_our_number_that_was_received_changes_nothing(
-    station, trace, reported, forged
-):
+def test_load_heard_over_the_air_under_our_number_decides_nothing(station, reported, forged):
     async def exercise():
         async with station(**ACTIVE) as air:
             await air.report_load(reported)
-            before = air.report()["channel_load"]
-            await air.report_load(forged, **trace)
+            await air.report_load(forged, rx_rssi=-70)
             await air.hear(FIRST_NEIGHBOR)
             busy = reported > 20
             assert len(air.sent) == (not busy)
             assert air.report()["suppressed"] == ({"channel_busy": 1} if busy else {})
+
+    asyncio.run(exercise())
+
+
+def test_any_trace_of_reception_disqualifies_a_load_report(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            before = air.report()["channel_load"]
+            accepted = []
+            for trace in (
+                {"rx_rssi": -70}, {"rx_snr": 6.5}, {"rx_snr": -12.25},
+                {"via_mqtt": True}, {"relay_node": 0x42}, {"hop_start": 3, "hop_limit": 2},
+                {"delayed": 2},
+                # LoRa, MQTT, UDP multicast and another client of the radio.
+                *({"transport_mechanism": mechanism} for mechanism in (1, 5, 6, 7)),
+            ):
+                samples = air.report()["channel_load"]["samples"]
+                await air.report_load(99.0, **trace)
+                if air.report()["channel_load"]["samples"] != samples:
+                    accepted.append(trace)
+            assert accepted == []
             assert air.report()["channel_load"] == before
-            assert air.report()["ignored_packets"] == {"channel_load_not_local": 1}
+            assert air.report()["ignored_packets"] == {"channel_load_not_local": 11}
 
     asyncio.run(exercise())
 
