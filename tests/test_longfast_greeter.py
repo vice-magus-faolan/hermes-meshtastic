@@ -1,9 +1,10 @@
 """Drive the built-in LongFast greeter from real SDK frames to an inert radio.
 
 Serialized ``FromRadio`` frames enter the official SDK client, cross its receive
-bus into the adapter that the installed plugin registered, and leave as decoded
-``ToRadio`` packets captured where the SDK would write to the socket. The model is
-replaced at Hermes' own request function. Only clocks are simulated.
+bus into the adapter that the installed plugin registered, and leave as framed
+``ToRadio`` bytes written to an inert socket, or to a loopback one where the
+kernel's own buffering matters. The model is replaced at Hermes' own request
+function. Only clocks are simulated.
 """
 
 import asyncio
@@ -11,8 +12,10 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 from importlib import import_module
@@ -78,11 +81,100 @@ def _channel(index, name, psk, role):
     return channel_pb2.Channel(index=index, settings=settings, role=role)
 
 
+def _queue_status(free, packet_id=0):
+    """The radio's report of free slots in its transmit queue."""
+
+    frame = mesh_pb2.FromRadio()
+    frame.queueStatus.free, frame.queueStatus.maxlen = free, 16
+    frame.queueStatus.mesh_packet_id = packet_id
+    return frame
+
+
+class InertSocket:
+    """Stands where the SDK keeps its TCP socket and decodes the frames it is given."""
+
+    def __init__(self, on_packet):
+        self._on_packet = on_packet
+        self._device = open(os.devnull, "wb")  # a descriptor that is always writable
+        self._pending = b""
+        self.takes = None  # how many bytes a non-blocking write accepts; None for all
+        self.shut = False
+
+    def fileno(self):
+        return self._device.fileno()
+
+    def gettimeout(self):
+        return None
+
+    def recv(self, _size):
+        return b""  # the far end is gone
+
+    def shutdown(self, _how):
+        self.shut = True
+
+    def close(self):
+        self._device.close()
+
+    def send(self, data, _flags=0):
+        if self.takes == 0:
+            raise BlockingIOError("inert socket is full")
+        if self.takes is not None:
+            self._pending += data[:self.takes]
+            return self.takes
+        self.sendall(data)
+        return len(data)
+
+    def sendall(self, data):
+        if self.shut:
+            raise BrokenPipeError("inert socket is shut down")
+        self._pending += data
+        while len(self._pending) >= 4:
+            assert self._pending[:2] == b"\x94\xc3", "broken framing"
+            end = 4 + int.from_bytes(self._pending[2:4], "big")
+            if len(self._pending) < end:
+                return
+            frame, self._pending = self._pending[4:end], self._pending[end:]
+            to_radio = mesh_pb2.ToRadio.FromString(frame)
+            if to_radio.HasField("packet"):
+                self._on_packet(to_radio.packet)
+
+
+class Held:
+    """Stop the next submitting thread before its last checks, as a busy host could."""
+
+    def __init__(self, transport):
+        self._reached, self._release, self._finished = (threading.Event() for _ in range(3))
+        confirm = transport._confirm_submission
+
+        async def hold(submit, *args):
+            transport._confirm_submission = confirm
+
+            def late():
+                self._reached.set()
+                try:
+                    self._release.wait(5)
+                    return submit(*args)
+                finally:
+                    self._finished.set()
+
+            return await confirm(late)
+
+        transport._confirm_submission = hold
+
+    async def reached(self):
+        assert await asyncio.to_thread(self._reached.wait, 5)
+
+    async def finish(self):
+        self._release.set()
+        assert await asyncio.to_thread(self._finished.wait, 5)
+
+
 class Station:
     """One simulated gateway process around the installed plugin and its radio."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, port=None):
         self._patch = monkeypatch
+        self._port = port  # a loopback listener to dial instead of the inert socket
         self.wall, self.mono = time.time(), 1000.0
         self.sent, self.prompts, self.turns = [], [], []
         self.model = self._model
@@ -113,7 +205,11 @@ class Station:
         installed = type(platform_registry.create_adapter("meshtastic", config)).__module__
         package = import_module(installed).__package__
         self.client = _radio_client()
-        self._patch.setattr(self.client, "_sendToRadioImpl", self._write)
+        if self._port is None:
+            self._dial()
+        else:
+            self.client.portNumber = self._port
+            self.client.myConnect()
         self._patch.setattr(
             import_module(".transport", package), "_default_tcp_client_factory",
             lambda *_: self.client,
@@ -129,8 +225,23 @@ class Station:
         self.adapter._transport._keepalive_enabled = False
         self.adapter.set_message_handler(self._turn)
         assert await self.adapter.connect()
+        self.client._handleFromRadio(_queue_status(16).SerializeToString())
         # The link opened in real time; packets heard from now on are newer.
         self.wall = max(self.wall, time.time())
+
+    def _dial(self):
+        self.client.socket = InertSocket(self._write)
+
+    async def reconnect(self):
+        """Lose the connection and let the SDK replace it inside the same client."""
+
+        lost = self.client.socket
+        self._patch.setattr(self.client, "myConnect", self._dial)
+        await asyncio.to_thread(self.client._readBytes, 1)
+        assert self.client.socket not in (None, lost) and self.client.isConnected.is_set()
+        known = mesh_pb2.FromRadio()
+        known.my_info.my_node_num = LOCAL
+        self.client._handleFromRadio(known.SerializeToString())
 
     async def shut_down(self):
         if self.adapter is not None:
@@ -152,11 +263,10 @@ class Station:
         message = SimpleNamespace(content=text)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None, model="m")
 
-    def _write(self, to_radio):
-        if to_radio.HasField("packet"):
-            self.sent.append(mesh_pb2.MeshPacket.FromString(to_radio.packet.SerializeToString()))
-            if self.on_write is not None:
-                self.on_write()
+    def _write(self, packet):
+        self.sent.append(packet)
+        if self.on_write is not None:
+            self.on_write()
 
     # Time and air ------------------------------------------------------------
 
@@ -186,8 +296,8 @@ class Station:
         frame.packet.decoded.payload = payload
         return frame
 
-    async def receive(self, frame, client=None):
-        """Deliver one frame and wait until the gateway has finished with it."""
+    async def deliver(self, frame, client=None):
+        """Pass one frame through the SDK's receive bus into the gateway."""
 
         (client or self.client)._handleFromRadio(frame.SerializeToString())
         loop, published = asyncio.get_running_loop(), asyncio.Event()
@@ -195,6 +305,11 @@ class Station:
         await asyncio.wait_for(published.wait(), 5)
         for _ in range(20):
             await asyncio.sleep(0)
+
+    async def receive(self, frame, client=None):
+        """Deliver one frame and wait until the greeter has finished with it."""
+
+        await self.deliver(frame, client)
         await self.settle()
 
     async def settle(self):
@@ -202,20 +317,25 @@ class Station:
             while len(self.greeter._tasks) > 1:  # everything but the ticker
                 await asyncio.sleep(0.005)
 
-    async def hear(self, sender, name="Trail Node", **overrides):
+    def named(self, sender, name="Trail Node", **overrides):
         user = mesh_pb2.User(id=f"!{sender:08x}", long_name=name, short_name="TN")
-        await self.receive(
-            self.packet(sender, "NODEINFO_APP", user.SerializeToString(), **overrides)
-        )
+        return self.packet(sender, "NODEINFO_APP", user.SerializeToString(), **overrides)
 
-    async def report_load(self, percent=5.0, **overrides):
+    async def hear(self, sender, name="Trail Node", **overrides):
+        await self.receive(self.named(sender, name, **overrides))
+
+    def load(self, percent=5.0, **overrides):
         telemetry = telemetry_pb2.Telemetry()
         telemetry.device_metrics.channel_utilization = percent
         telemetry.device_metrics.air_util_tx = 0.5
         fields = {"rx_rssi": 0, "rx_snr": 0, "hop_start": 0, "channel": 0} | overrides
-        await self.receive(
-            self.packet(LOCAL, "TELEMETRY_APP", telemetry.SerializeToString(), **fields)
-        )
+        return self.packet(LOCAL, "TELEMETRY_APP", telemetry.SerializeToString(), **fields)
+
+    async def report_load(self, percent=5.0, **overrides):
+        await self.receive(self.load(percent, **overrides))
+
+    def direct_message(self, text):
+        return self.packet(FRIEND, "TEXT_MESSAGE_APP", text, to=LOCAL, channel=0)
 
     # Evidence ----------------------------------------------------------------
 
@@ -223,8 +343,16 @@ class Station:
     def greetings(self):
         return [p.decoded.payload.decode() for p in self.sent if p.to == BROADCAST_NUM]
 
+    @property
+    def replies(self):
+        return [p.decoded.payload.decode() for p in self.sent if p.to == FRIEND]
+
     def report(self):
         return self.greeter.report()
+
+    @property
+    def outcomes(self):
+        return self.report()["greeting_outcomes"]
 
     def saved(self):
         return json.loads(_state_file().read_text(encoding="utf-8"))
@@ -259,10 +387,10 @@ def station(monkeypatch, registered_platform):
     shutil.rmtree(HOME / "plugin-data", ignore_errors=True)
 
     @asynccontextmanager
-    async def run(*, learned=True, **settings):
+    async def run(*, learned=True, port=None, **settings):
         if settings:
             configure(**settings)
-        running = Station(monkeypatch)
+        running = Station(monkeypatch, port)
         await running.boot()
         try:
             if learned:
@@ -465,6 +593,40 @@ def test_unnamed_neighbor_waits_for_its_name_and_is_greeted_once(station):
             await air.hear(FIRST_NEIGHBOR + 1)
             assert len(air.greetings) == 1
             assert air.report()["suppressed"] == {"no_name": 1}
+
+    asyncio.run(exercise())
+
+
+def test_nameless_neighbor_counted_in_passive_mode_is_never_greeted(station):
+    async def exercise():
+        async with station(**PASSIVE) as air:
+            await air.receive(air.packet(FIRST_NEIGHBOR))
+            assert air.report()["new_neighbors"] == 1
+            configure(**ACTIVE)
+            await air.listen(60)
+            await air.hear(FIRST_NEIGHBOR, name="Passive Newcomer")
+            assert air.sent == [] and air.prompts == []
+            # Control: greetings are on, and nothing else holds them back.
+            await air.hear(FIRST_NEIGHBOR + 1, name="Active Newcomer")
+            assert len(air.greetings) == 1 and "Active Newcomer" in air.greetings[0]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("minutes", "greeted"), [(29, True), (31, False)])
+def test_nameless_packets_do_not_extend_the_wait_for_a_name(station, minutes, greeted):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.receive(air.packet(FIRST_NEIGHBOR))
+            for _ in range(2):
+                air.pass_time(10 * 60)
+                await air.receive(air.packet(FIRST_NEIGHBOR))
+            # No tick of the greeter's own falls between the deadline and the name.
+            air.pass_time((minutes - 20) * 60)
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR, name="Late Name")
+            assert len(air.greetings) == greeted
+            assert air.report()["suppressed"] == ({} if greeted else {"no_name": 1})
 
     asyncio.run(exercise())
 
@@ -699,18 +861,91 @@ def test_everything_is_checked_again_after_the_model_wait(station, change, outco
     asyncio.run(exercise())
 
 
-def test_channel_is_verified_in_the_submitting_thread(station):
+async def _make_passive(air):
+    del air
+    configure(**PASSIVE)
+
+
+async def _make_channel_busy(air):
+    await air.deliver(air.load(40.0))
+
+
+async def _outlast_load_report(air):
+    air.pass_time(11 * 60)
+
+
+async def _move_longfast(air):
+    _change_destination(air)
+
+
+async def _drop_socket(air):
+    air.client.socket = None  # as it is while the SDK reconnects
+
+
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        (_make_passive, "withdrawn_disabled"),
+        (_make_channel_busy, "withdrawn_channel_load"),
+        (_outlast_load_report, "withdrawn_channel_load"),
+        (_move_longfast, "withdrawn_destination"),
+        (_drop_socket, "withdrawn_destination"),
+        (Station.reconnect, "withdrawn_destination"),
+    ],
+)
+def test_everything_is_checked_in_the_submitting_thread(station, change, outcome):
     async def exercise():
         async with station(**ACTIVE) as air:
-            send = air.adapter._transport.send_to_direct_neighbors
+            held = Held(air.adapter._transport)
+            await air.deliver(air.named(FIRST_NEIGHBOR))
+            await held.reached()
+            await change(air)
+            await held.finish()
+            await air.settle()
+            assert air.sent == [] and air.outcomes == {outcome: 1}
 
-            async def delayed(**kwargs):
-                _change_destination(air)
-                return await send(**kwargs)
+    asyncio.run(exercise())
 
-            air.adapter._transport.send_to_direct_neighbors = delayed
+
+def test_submission_that_outlives_its_deadline_writes_nothing(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            air.adapter._transport._send_timeout_seconds = 0.05
+            held = Held(air.adapter._transport)
             await air.hear(FIRST_NEIGHBOR)
-            assert air.sent == [] and air.report()["greeting_outcomes"] == {"not_sent": 1}
+            await held.finish()
+            assert air.sent == [] and air.outcomes == {"not_sent": 1}
+
+    asyncio.run(exercise())
+
+
+def test_stopped_greeter_writes_nothing_even_if_the_link_stays_up(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            held = Held(air.adapter._transport)
+            await air.deliver(air.named(FIRST_NEIGHBOR))
+            await held.reached()
+            await air.greeter.stop()
+            await held.finish()
+            assert air.adapter._transport.connected and air.sent == []
+
+    asyncio.run(exercise())
+
+
+def test_reconnected_link_must_report_load_and_queue_again(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.reconnect()
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.report()["suppressed"] == {"channel_load_unknown": 1}
+            await air.report_load()
+            await air.hear(FIRST_NEIGHBOR + 1)
+            assert air.sent == [] and air.outcomes == {"not_sent": 1}
+            # Once the new connection has reported both, greetings resume.
+            await air.receive(_queue_status(16))
+            await _next_hour(air)
+            await air.hear(FIRST_NEIGHBOR + 2)
+            assert len(air.greetings) == 1
 
     asyncio.run(exercise())
 
@@ -748,15 +983,203 @@ def test_unconfirmed_and_unacknowledged_greetings_are_never_repeated(station):
 def test_greeting_does_not_wait_for_a_full_radio_queue(station):
     async def exercise():
         async with station(**ACTIVE) as air:
-            full = mesh_pb2.FromRadio()
-            full.queueStatus.free, full.queueStatus.maxlen = 0, 16
-            await air.receive(full)
+            await air.receive(_queue_status(0))
             await air.hear(FIRST_NEIGHBOR)
-            assert air.report()["greeting_outcomes"] == {"not_sent": 1}
-            full.queueStatus.free = 16
-            await air.receive(full)
+            assert air.outcomes == {"not_sent": 1}
+            await air.receive(_queue_status(16))
             await asyncio.sleep(0.6)  # longer than the SDK's own queue poll
             assert air.sent == [] and not air.client.queue
+
+    asyncio.run(exercise())
+
+
+class _VanishingSlots:
+    """Queue status that fills up right after it has been read once."""
+
+    def __init__(self):
+        self._reads = 0
+
+    @property
+    def free(self):
+        self._reads += 1
+        return 2 if self._reads == 1 else 0
+
+    @free.setter
+    def free(self, _value):
+        pass
+
+
+def test_slot_lost_after_the_check_never_causes_a_later_write(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            air.adapter._transport._send_timeout_seconds = 0.2
+            air.client.queueStatus = _VanishingSlots()
+            await air.hear(FIRST_NEIGHBOR)
+            written = len(air.sent)
+            await air.receive(_queue_status(16))
+            await asyncio.sleep(0.6)
+            assert len(air.sent) == written and not air.client.queue
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("free", [None, 1])
+def test_unknown_or_last_queue_slot_is_left_alone(station, free):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            if free is None:
+                air.client.queueStatus = None
+            else:
+                await air.receive(_queue_status(free))
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.outcomes == {"not_sent": 1}
+            await air.receive(air.direct_message(b"ping"))
+            await _until(lambda: air.replies)
+
+    asyncio.run(exercise())
+
+
+def test_chat_that_takes_a_slot_first_wins(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.receive(_queue_status(2))
+            held = Held(air.adapter._transport)
+            await air.deliver(air.named(FIRST_NEIGHBOR))
+            await held.reached()
+            await air.deliver(air.direct_message(b"ping"))
+            await _until(lambda: air.replies)
+            await held.finish()
+            await air.settle()
+            assert air.replies == ["re: ping"] and air.greetings == []
+            assert air.outcomes == {"not_sent": 1}
+
+    asyncio.run(exercise())
+
+
+def test_greeting_gives_way_to_chat_that_is_still_being_sent(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.receive(_queue_status(0))
+            await air.deliver(air.direct_message(b"ping"))
+            await _until(lambda: air.client.queue)  # the reply now waits inside the SDK
+            await air.receive(_queue_status(16))
+            await air.hear(FIRST_NEIGHBOR)
+            await _until(lambda: air.replies)
+            assert air.replies == ["re: ping"] and air.greetings == []
+            assert air.outcomes == {"not_sent": 1}
+
+    asyncio.run(exercise())
+
+
+def test_greeting_is_the_packet_the_sdk_would_send_and_leaves_its_queue_usable(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            await air.hear(FIRST_NEIGHBOR)
+            (ours,) = air.sent
+            # The radio reports on a packet that the SDK's queue never held.
+            await air.receive(_queue_status(15, ours.id))
+            await air.receive(air.direct_message(b"ping"))
+            await _until(lambda: air.replies)
+            assert air.replies == ["re: ping"] and len(air.sent) == 2
+
+            air.client.sendData(
+                ours.decoded.payload, destinationId="^all", portNum=Port.TEXT_MESSAGE_APP,
+                channelIndex=LONGFAST, hopLimit=0,
+                priority=mesh_pb2.MeshPacket.Priority.BACKGROUND,
+            )
+            theirs = next(packet for packet in air.sent[2:] if packet.to == BROADCAST_NUM)
+            assert ours.id not in (0, theirs.id)
+            theirs.id = ours.id
+            assert ours == theirs
+
+    asyncio.run(exercise())
+
+
+def _stall(link):
+    """Fill a connection whose far end reads nothing, until the kernel takes no more."""
+
+    refused = 0
+    while refused < 4:
+        try:
+            link.send(bytes(4096), socket.MSG_DONTWAIT)
+            refused = 0
+        except BlockingIOError:
+            refused += 1
+            time.sleep(0.05)
+
+
+def _drain(link):
+    link.settimeout(0.5)
+    received = b""
+    try:
+        while data := link.recv(65536):
+            received += data
+    except TimeoutError:
+        pass
+    return received
+
+
+def test_stalled_connection_gets_no_greeting_even_after_it_drains(station):
+    async def exercise():
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            async with station(port=server.getsockname()[1], **ACTIVE) as air:
+                radio, _ = server.accept()
+                with radio:
+                    air.adapter._transport._send_timeout_seconds = 0.2
+                    await asyncio.to_thread(_stall, air.client.socket)
+                    await air.hear(FIRST_NEIGHBOR, name="Trail Node")
+                    assert b"Trail Node" not in await asyncio.to_thread(_drain, radio)
+                    assert air.outcomes == {"not_sent": 1}
+
+                    # The same connection, opened by the SDK itself, carries the next one.
+                    await _next_hour(air)
+                    await air.hear(FIRST_NEIGHBOR + 1, name="Ridge Runner")
+                    frame = await asyncio.to_thread(_drain, radio)
+                    assert frame[:4] == b"\x94\xc3" + (len(frame) - 4).to_bytes(2, "big")
+                    packet = mesh_pb2.ToRadio.FromString(frame[4:]).packet
+                    assert b"Ridge Runner" in packet.decoded.payload
+                    assert air.outcomes == {"not_sent": 1, "submitted": 1}
+
+    asyncio.run(exercise())
+
+
+def test_refused_write_is_not_retried(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            air.client.socket.takes = 0
+            await air.hear(FIRST_NEIGHBOR)
+            assert air.outcomes == {"not_sent": 1} and not air.client.socket.shut
+            air.client.socket.takes = None
+            await air.receive(air.direct_message(b"ping"))
+            await _until(lambda: air.replies)
+            assert air.greetings == []
+
+    asyncio.run(exercise())
+
+
+def test_partial_write_ends_the_connection_and_is_never_completed(station):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            torn = air.client.socket
+            torn.takes = 10
+            await air.hear(FIRST_NEIGHBOR)
+            # Half a frame would swallow the start of whatever chat sends next.
+            assert air.outcomes == {"unconfirmed": 1} and torn.shut
+            await air.reconnect()
+            await air.receive(air.direct_message(b"ping"))
+            await _until(lambda: air.replies)
+            assert air.replies == ["re: ping"] and air.greetings == []
+
+    asyncio.run(exercise())
+
+
+def test_untested_sdk_release_sends_no_greeting(station, monkeypatch):
+    async def exercise():
+        async with station(**ACTIVE) as air:
+            with monkeypatch.context() as newer:
+                newer.setattr("importlib.metadata.version", lambda _name: "2.8.0")
+                await air.hear(FIRST_NEIGHBOR)
+            assert air.sent == [] and air.outcomes == {"not_sent": 1}
 
     asyncio.run(exercise())
 
