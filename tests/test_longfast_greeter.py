@@ -1073,6 +1073,7 @@ def test_hearing_expires_on_either_clock_during_the_model_wait(
                 return MODEL_LINE
 
             air.model = slow
+            air.pass_time(10)  # so that the clock set back is still later than the load report
             air.wall = float(int(air.wall) + 1)  # whole seconds, as the radio counts them
             await air.hear(FIRST_NEIGHBOR, rx_time=int(air.wall) - age)
             assert len(air.sent) == greeted
